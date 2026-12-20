@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -234,7 +235,12 @@ void render(SDL_Renderer* renderer, TextRenderer& text, AppState& state) {
         status = state.status;
     }
     text.draw(54.0F, 157.0F, truncate_utf8(status, 96));
-    text.draw(54.0F, 185.0F, "接收文件保存至 ./received。请告知发送方本机局域网 IPv4 地址。",
+#ifdef __APPLE__
+    constexpr auto receive_hint = "接收文件保存至 ~/received。请告知发送方本机局域网 IPv4 地址。";
+#else
+    constexpr auto receive_hint = "接收文件保存至 ./received。请告知发送方本机局域网 IPv4 地址。";
+#endif
+    text.draw(54.0F, 185.0F, receive_hint,
               {150, 166, 184, 255});
 
     fill_rect(renderer, {36.0F, 232.0F, 888.0F, 330.0F}, {22, 32, 45, 255});
@@ -434,7 +440,15 @@ int run_app() {
     SDL_StartTextInput(window);
     std::jthread receiver([state](std::stop_token stop) {
         try {
-            run_receiver("received", default_port, stop,
+            std::filesystem::path directory = "received";
+#ifdef __APPLE__
+            const char* home = SDL_GetUserFolder(SDL_FOLDER_HOME);
+            if (!home) {
+                throw std::runtime_error(SDL_GetError());
+            }
+            directory = std::filesystem::path(home) / directory;
+#endif
+            run_receiver(directory, default_port, stop,
                          [state](std::uint64_t done, std::uint64_t total) {
                              set_progress(*state, done, total);
                          },

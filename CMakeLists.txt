@@ -49,6 +49,14 @@ endif()
 
 if(WIN32)
     add_executable(lantern WIN32 src/main.cpp src/ui.cpp)
+elseif(APPLE)
+    add_executable(lantern MACOSX_BUNDLE src/main.cpp src/ui.cpp)
+    set_target_properties(lantern PROPERTIES
+        OUTPUT_NAME Lantern
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.github.lyllfrozen.lantern"
+        MACOSX_BUNDLE_BUNDLE_NAME Lantern
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
 else()
     add_executable(lantern src/main.cpp src/ui.cpp)
 endif()

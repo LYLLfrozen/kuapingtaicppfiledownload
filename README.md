@@ -5,7 +5,7 @@ Lantern 是一个早期的 C++20 局域网文件传输程序，提供中文图�
 ## 当前功能
 
 - 通过 IPv4 TCP 在可信任的局域网内发送文件。
-- 启动后自动监听 TCP `45987` 端口，接收的文件保存在程序工作目录下的 `received` 文件夹。
+- 启动后自动监听 TCP `45987` 端口，macOS 将文件保存到 `~/received`，其他平台保存到工作目录下的 `received`。
 - 使用 256 KiB 缓冲区流式传输，显示进度，支持空文件，并避免覆盖同名文件。
 - 传输完成后才将临时文件改为正式文件；中断的传输会清理临时文件。
 - 接收端绑定所有网络接口。首次运行时请允许防火墙开放 TCP `45987`。
@@ -33,7 +33,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-传输核心在 macOS/Linux 使用 BSD sockets，在 Windows 使用 Winsock。桌面平台共用同一套 CMake 项目和界面源码。本地环境目前只具备 Windows 编译工具链；macOS 构建由仓库中的 GitHub Actions 工作流覆盖，需推送仓库后查看 CI 结果。
+传输核心在 macOS/Linux 使用 BSD sockets，在 Windows 使用 Winsock。桌面平台共用同一套 CMake 项目和界面源码。macOS 编译完成后可双击 `build/Lantern.app` 启动。
 
 ## 使用方法
 
@@ -47,7 +47,3 @@ SDL3 会在支持的平台上显示系统文件选择对话框，也可以直接
 ## Android 和 iOS
 
 共享传输代码和 SDL 界面没有使用桌面专有 API，但 Android/iOS 的应用打包、系统文件提供器集成、签名和设备测试尚未完成。因此当前项目尚不能宣称已经支持或验证移动端构建。
-
-## Git 工作流
-
-当前项目仅初始化在本地 `main` 分支。要公开发布，请先在你的 GitHub 账号或组织下创建空的 public 仓库，再添加 `origin` 并推送 `main` 分支。
