@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(LanternTransfer VERSION 0.5.0 LANGUAGES CXX)
+project(LanternTransfer VERSION 0.5.1 LANGUAGES CXX)
 
 include(FetchContent)
 include(CTest)
@@ -49,6 +49,7 @@ endif()
 
 if(WIN32)
     add_executable(lantern WIN32 src/main.cpp src/ui.cpp)
+    target_link_libraries(lantern PRIVATE shell32 ole32)
 elseif(APPLE)
     add_executable(lantern MACOSX_BUNDLE src/main.cpp src/ui.cpp)
     set_target_properties(lantern PROPERTIES

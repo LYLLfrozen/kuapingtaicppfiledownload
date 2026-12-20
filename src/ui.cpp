@@ -1,6 +1,15 @@
 #include "lantern/transfer.hpp"
 #include "lantern/ui.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#endif
+
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
 
@@ -437,14 +446,34 @@ bool reveal_download(const std::filesystem::path& file, const std::filesystem::p
     const bool select = !file.empty() && std::filesystem::is_regular_file(file, ec);
     const auto path = std::filesystem::absolute(select ? file : directory, ec);
     if (ec) return false;
+#ifdef _WIN32
+    const auto folder = select ? path.parent_path() : path;
+    if (!select) {
+        std::filesystem::create_directories(folder, ec);
+        if (ec) return false;
+    }
+
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool opened = false;
+    if (select && (SUCCEEDED(init) || init == RPC_E_CHANGED_MODE)) {
+        // With zero children the shell selects the absolute item in its parent.
+        PIDLIST_ABSOLUTE item = nullptr;
+        if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &item, 0, nullptr))) {
+            opened = SUCCEEDED(SHOpenFolderAndSelectItems(item, 0, nullptr, 0));
+            CoTaskMemFree(item);
+        }
+    }
+    if (!opened) {
+        const auto result = ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr,
+                                          nullptr, SW_SHOWNORMAL);
+        opened = reinterpret_cast<INT_PTR>(result) > 32;
+    }
+    if (SUCCEEDED(init)) CoUninitialize();
+    return opened;
+#else
 #ifdef __APPLE__
     const char* args[] = {"/usr/bin/open", select ? "-R" : path.c_str(),
                           select ? path.c_str() : nullptr, nullptr};
-#elif defined(_WIN32)
-    const auto bytes = path.u8string();
-    const auto target = std::string(select ? "/select," : "") +
-                        std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    const char* args[] = {"explorer.exe", target.c_str(), nullptr};
 #else
     const auto folder = select ? path.parent_path() : path;
     const char* args[] = {"xdg-open", folder.c_str(), nullptr};
@@ -453,6 +482,7 @@ bool reveal_download(const std::filesystem::path& file, const std::filesystem::p
     if (!process) return false;
     SDL_DestroyProcess(process);
     return true;
+#endif
 }
 
 struct Dialog {
@@ -790,7 +820,13 @@ int run_app() {
                     s.task.status = "正在取消下载…";
                     sender.request_stop();
                 } else if (hit(reveal_button)) {
-                    if (!reveal_download(s.download_path, s.directory)) s.hint = "无法打开下载位置";
+                    const auto file = s.download_path;
+                    const auto directory = s.directory;
+                    lock.unlock();
+                    const bool opened = reveal_download(file, directory);
+                    lock.lock();
+                    if (!opened) s.hint = "无法打开下载位置";
+                    else if (s.hint == "无法打开下载位置") s.hint.clear();
                 } else if (hit(pause_button) && s.downloading && !s.saved && !s.cancelling && !s.task.complete) {
                     if (s.paused) {
                         s.pause_requested = false;
