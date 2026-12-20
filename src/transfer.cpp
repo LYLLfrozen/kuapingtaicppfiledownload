@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstring>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -46,7 +45,7 @@ public:
     SocketRuntime() {
         WSADATA data{};
         if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
-            throw std::runtime_error("Unable to initialize Windows sockets.");
+            throw std::runtime_error("无法初始化 Windows 网络组件。");
         }
     }
 
@@ -76,7 +75,7 @@ public:
             if (setsockopt(value_, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) {
                 close_socket(value_);
                 value_ = invalid_socket;
-                throw std::runtime_error(socket_error("Configuring socket"));
+                throw std::runtime_error(socket_error("配置套接字失败"));
             }
         }
 #endif
@@ -120,10 +119,10 @@ private:
 
 std::string socket_error(const char* operation) {
 #ifdef _WIN32
-    return std::string(operation) + " failed (socket error " +
-           std::to_string(WSAGetLastError()) + ").";
+    return std::string(operation) + "（套接字错误 " +
+           std::to_string(WSAGetLastError()) + "）。";
 #else
-    return std::string(operation) + " failed: " + std::strerror(errno);
+    return std::string(operation) + "（系统错误 " + std::to_string(errno) + "）。";
 #endif
 }
 
@@ -151,7 +150,7 @@ bool wait_for_socket(NativeSocket socket, bool writing, std::stop_token stop) {
             return true;
         }
         if (ready < 0) {
-            throw std::runtime_error(socket_error("Waiting for socket"));
+            throw std::runtime_error(socket_error("等待网络套接字失败"));
         }
     }
     return false;
@@ -181,7 +180,7 @@ bool send_all(NativeSocket socket, const char* data, std::size_t size, std::stop
 #endif
 #endif
         if (count <= 0) {
-            throw std::runtime_error(socket_error("Sending data"));
+            throw std::runtime_error(socket_error("发送数据失败"));
         }
         sent += static_cast<std::size_t>(count);
     }
@@ -203,10 +202,10 @@ bool receive_exact(NativeSocket socket, char* data, std::size_t size, std::stop_
         const auto count = ::recv(socket, data + received, size - received, 0);
 #endif
         if (count == 0) {
-            throw std::runtime_error("The connection closed before the transfer finished.");
+            throw std::runtime_error("连接在文件传输完成前已断开。");
         }
         if (count < 0) {
-            throw std::runtime_error(socket_error("Receiving data"));
+            throw std::runtime_error(socket_error("接收数据失败"));
         }
         received += static_cast<std::size_t>(count);
     }
@@ -270,7 +269,7 @@ std::filesystem::path unique_destination(const std::filesystem::path& folder,
             return candidate;
         }
     }
-    throw std::runtime_error("Unable to choose an unused destination filename.");
+    throw std::runtime_error("无法为接收文件分配未占用的文件名。");
 }
 
 void receive_one(NativeSocket listener,
@@ -290,7 +289,7 @@ void receive_one(NativeSocket listener,
 #endif
     Socket client(accept(listener, reinterpret_cast<sockaddr*>(&peer), &peer_size));
     if (!client) {
-        throw std::runtime_error(socket_error("Accepting connection"));
+        throw std::runtime_error(socket_error("接受网络连接失败"));
     }
 
     std::array<char, 16> header{};
@@ -298,13 +297,13 @@ void receive_one(NativeSocket listener,
         return;
     }
     if (std::string_view(header.data(), 4) != "LFT1") {
-        throw std::runtime_error("The sender used an unsupported transfer protocol.");
+        throw std::runtime_error("发送方使用了不支持的传输协议。");
     }
 
     const auto name_size = read_u32(header.data() + 4);
     const auto file_size = read_u64(header.data() + 8);
     if (name_size == 0 || name_size > max_filename_size) {
-        throw std::runtime_error("The sender supplied an invalid filename.");
+        throw std::runtime_error("发送方提供的文件名无效。");
     }
 
     std::string incoming_name(name_size, '\0');
@@ -314,7 +313,7 @@ void receive_one(NativeSocket listener,
     if (incoming_name.find_first_of("/\\:") != std::string::npos ||
         incoming_name == "." || incoming_name == ".." ||
         incoming_name.find('\0') != std::string::npos) {
-        throw std::runtime_error("The sender supplied an unsafe filename.");
+        throw std::runtime_error("发送方提供的文件名包含不安全路径。");
     }
     const auto filename = path_from_utf8_impl(incoming_name);
     std::filesystem::create_directories(output_directory);
@@ -339,10 +338,10 @@ void receive_one(NativeSocket listener,
 
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
     if (!output) {
-        throw std::runtime_error("Unable to create the received file.");
+        throw std::runtime_error("无法创建接收文件，请检查磁盘空间和目录权限。");
     }
     if (on_status) {
-        on_status("Receiving " + incoming_name);
+        on_status("正在接收：" + incoming_name);
     }
     std::vector<char> buffer(buffer_size);
     std::uint64_t completed = 0;
@@ -354,7 +353,7 @@ void receive_one(NativeSocket listener,
         }
         output.write(buffer.data(), static_cast<std::streamsize>(amount));
         if (!output) {
-            throw std::runtime_error("Writing the received file failed.");
+            throw std::runtime_error("写入接收文件失败，请检查磁盘空间和目录权限。");
         }
         completed += amount;
         if (on_progress) {
@@ -363,7 +362,7 @@ void receive_one(NativeSocket listener,
     }
     output.close();
     if (!output) {
-        throw std::runtime_error("Finalizing the received file failed.");
+        throw std::runtime_error("保存接收文件失败。");
     }
 
     std::filesystem::rename(temporary, destination);
@@ -371,12 +370,12 @@ void receive_one(NativeSocket listener,
     const char acknowledgement = 1;
     if (!send_all(client.get(), &acknowledgement, 1, stop)) {
         if (on_status) {
-            on_status("File saved; sender disconnected before confirmation.");
+            on_status("文件已保存；发送方在收到确认前断开连接。");
         }
         return;
     }
     if (on_status) {
-        on_status("Saved " + path_to_utf8(destination));
+        on_status("已保存：" + path_to_utf8(destination));
     }
 }
 
@@ -396,31 +395,32 @@ void send_file(const std::string& ipv4_address,
     std::error_code file_error;
     const auto file_size = std::filesystem::file_size(file, file_error);
     if (file_error) {
-        throw std::runtime_error("Unable to read the selected file: " + file_error.message());
+        throw std::runtime_error("无法读取所选文件（系统错误 " +
+                                 std::to_string(file_error.value()) + "）。");
     }
     std::ifstream input(file, std::ios::binary);
     if (!input) {
-        throw std::runtime_error("Unable to open the selected file.");
+        throw std::runtime_error("无法打开所选文件。");
     }
 
     const auto filename = path_to_utf8(file.filename());
     if (filename.empty() || filename.size() > max_filename_size ||
         filename.find('\0') != std::string::npos) {
-        throw std::runtime_error("The selected filename is empty or too long.");
+        throw std::runtime_error("所选文件名为空或过长。");
     }
 
     Socket connection(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (!connection) {
-        throw std::runtime_error(socket_error("Creating socket"));
+        throw std::runtime_error(socket_error("创建网络套接字失败"));
     }
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
     if (inet_pton(AF_INET, ipv4_address.c_str(), &address.sin_addr) != 1) {
-        throw std::runtime_error("Enter a valid IPv4 address.");
+        throw std::runtime_error("请输入有效的 IPv4 地址。");
     }
     if (connect(connection.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-        throw std::runtime_error(socket_error("Connecting to receiver"));
+        throw std::runtime_error(socket_error("连接接收方失败"));
     }
 
     std::array<char, 16> header{};
@@ -430,7 +430,7 @@ void send_file(const std::string& ipv4_address,
     if (!send_all(connection.get(), header.data(), header.size(), stop) ||
         !send_all(connection.get(), filename.data(), filename.size(), stop)) {
         if (on_status) {
-            on_status("Transfer cancelled.");
+            on_status("传输已取消。");
         }
         return;
     }
@@ -440,7 +440,7 @@ void send_file(const std::string& ipv4_address,
     while (completed < file_size) {
         if (stop.stop_requested()) {
             if (on_status) {
-                on_status("Transfer cancelled.");
+                on_status("传输已取消。");
             }
             return;
         }
@@ -449,11 +449,11 @@ void send_file(const std::string& ipv4_address,
         input.read(buffer.data(), static_cast<std::streamsize>(amount));
         const auto read = input.gcount();
         if (read <= 0) {
-            throw std::runtime_error("Reading the selected file failed during transfer.");
+            throw std::runtime_error("传输过程中读取所选文件失败。");
         }
         if (!send_all(connection.get(), buffer.data(), static_cast<std::size_t>(read), stop)) {
             if (on_status) {
-                on_status("Transfer cancelled.");
+                on_status("传输已取消。");
             }
             return;
         }
@@ -466,15 +466,15 @@ void send_file(const std::string& ipv4_address,
     char acknowledgement = 0;
     if (!receive_exact(connection.get(), &acknowledgement, 1, stop)) {
         if (on_status) {
-            on_status("Transfer cancelled.");
+            on_status("传输已取消。");
         }
         return;
     }
     if (acknowledgement != 1) {
-        throw std::runtime_error("The receiver did not confirm the saved file.");
+        throw std::runtime_error("接收方未确认文件已保存。");
     }
     if (on_status) {
-        on_status("Transfer complete.");
+        on_status("传输完成。");
     }
 }
 
@@ -486,7 +486,7 @@ void run_receiver(const std::filesystem::path& output_directory,
     SocketRuntime runtime;
     Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (!listener) {
-        throw std::runtime_error(socket_error("Creating receiver socket"));
+        throw std::runtime_error(socket_error("创建接收套接字失败"));
     }
 
     int reuse = 1;
@@ -496,7 +496,7 @@ void run_receiver(const std::filesystem::path& output_directory,
 #else
     if (setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
 #endif
-        throw std::runtime_error(socket_error("Configuring receiver socket"));
+        throw std::runtime_error(socket_error("配置接收套接字失败"));
     }
 
     sockaddr_in address{};
@@ -504,7 +504,7 @@ void run_receiver(const std::filesystem::path& output_directory,
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(port);
     if (bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-        throw std::runtime_error(socket_error("Binding receiver socket"));
+        throw std::runtime_error(socket_error("绑定接收端口失败"));
     }
     sockaddr_in bound_address{};
 #ifdef _WIN32
@@ -514,15 +514,15 @@ void run_receiver(const std::filesystem::path& output_directory,
 #endif
     if (getsockname(listener.get(), reinterpret_cast<sockaddr*>(&bound_address),
                     &bound_address_size) != 0) {
-        throw std::runtime_error(socket_error("Reading receiver port"));
+        throw std::runtime_error(socket_error("读取接收端口失败"));
     }
     const auto bound_port = ntohs(bound_address.sin_port);
     if (listen(listener.get(), SOMAXCONN) != 0) {
-        throw std::runtime_error(socket_error("Listening for incoming transfers"));
+        throw std::runtime_error(socket_error("启动接收监听失败"));
     }
     if (on_status) {
-        on_status("Listening on port " + std::to_string(bound_port) +
-                  "; received files are saved in " + path_to_utf8(output_directory));
+        on_status("正在监听端口 " + std::to_string(bound_port) +
+                  "；接收文件保存至 " + path_to_utf8(output_directory));
     }
 
     while (!stop.stop_requested()) {
@@ -530,7 +530,7 @@ void run_receiver(const std::filesystem::path& output_directory,
             receive_one(listener.get(), output_directory, stop, on_progress, on_status);
         } catch (const std::exception& error) {
             if (on_status) {
-                on_status(std::string("Transfer failed: ") + error.what());
+                on_status(std::string("传输失败：") + error.what());
             }
         }
     }

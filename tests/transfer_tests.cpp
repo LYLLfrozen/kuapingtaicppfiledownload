@@ -82,15 +82,15 @@ int main() {
                     output_directory, 0, stop, {},
                     [&](const std::string& status) {
                         std::lock_guard lock(mutex);
-                        constexpr std::string_view prefix = "Listening on port ";
+                        constexpr std::string_view prefix = "正在监听端口 ";
                         if (status.starts_with(prefix)) {
                             const auto end = status.find(';', prefix.size());
                             port = static_cast<std::uint16_t>(
                                 std::stoul(status.substr(prefix.size(), end - prefix.size())));
                             listening = true;
-                        } else if (status.starts_with("Saved ")) {
+                        } else if (status.starts_with("已保存：")) {
                             ++saved_count;
-                        } else if (status.starts_with("Transfer failed:")) {
+                        } else if (status.starts_with("传输失败：")) {
                             receiver_error = status;
                         }
                         changed.notify_all();

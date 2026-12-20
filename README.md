@@ -1,6 +1,6 @@
 # Lantern Transfer
 
-Lantern 是一个早期的 C++20 局域网文件传输程序，界面自行绘制。SDL3 仅负责跨平台窗口、输入和基础绘图；界面逻辑、TCP 文件传输和协议由本项目实现，不使用 Qt。
+Lantern 是一个早期的 C++20 局域网文件传输程序，提供中文图形界面。界面自行绘制；SDL3 负责跨平台窗口、输入和基础绘图，SDL_ttf 负责文字渲染；界面逻辑、TCP 文件传输和协议由本项目实现，不使用 Qt。Windows 版本以 GUI 子系统启动，不会额外弹出命令行窗口。
 
 ## 当前功能
 
@@ -13,7 +13,7 @@ Lantern 是一个早期的 C++20 局域网文件传输程序，界面自行绘�
 
 ## Windows 编译
 
-需要 CMake 3.24+、Git 和支持 C++20 的编译器。首次 CMake 配置时会从 SDL 官方 Git 仓库获取 SDL3 3.2.10。
+需要 CMake 3.24+、Git 和支持 C++20 的编译器。首次 CMake 配置时会获取 SDL3、SDL_ttf 和 FreeType。程序使用系统中文字体：Windows 使用微软雅黑/黑体，macOS 使用苹方，Linux 使用 Noto Sans CJK、文泉驿或文鼎明体；若系统没有这些字体，程序会提示安装中文字体。
 
 ```powershell
 cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_CXX_COMPILER=g++
@@ -39,7 +39,7 @@ ctest --test-dir build --output-on-failure
 
 1. 在两台电脑上运行 Lantern。接收端会监听 TCP `45987`。
 2. 在接收端操作系统中找到本机的局域网 IPv4 地址。
-3. 在发送端输入该地址和端口，选择文件并点击 **Send**。
+3. 在发送端输入该地址和端口，选择文件并点击“发送”。
 4. 接收端会将文件保存到 `received` 文件夹。
 
 SDL3 会在支持的平台上显示系统文件选择对话框，也可以直接编辑路径输入框。

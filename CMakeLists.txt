@@ -24,6 +24,21 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(SDL3)
 
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(SDLTTF_VENDORED ON CACHE BOOL "" FORCE)
+set(SDLTTF_HARFBUZZ OFF CACHE BOOL "" FORCE)
+set(SDLTTF_PLUTOSVG OFF CACHE BOOL "" FORCE)
+set(SDLTTF_SAMPLES OFF CACHE BOOL "" FORCE)
+set(SDLTTF_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    SDL3_ttf
+    GIT_REPOSITORY https://github.com/libsdl-org/SDL_ttf.git
+    GIT_TAG release-3.2.2
+    GIT_SHALLOW TRUE
+    GIT_SUBMODULES external/freetype
+)
+FetchContent_MakeAvailable(SDL3_ttf)
+
 add_library(lantern_transfer
     src/transfer.cpp
 )
@@ -32,11 +47,16 @@ if(WIN32)
     target_link_libraries(lantern_transfer PRIVATE ws2_32)
 endif()
 
-add_executable(lantern
-    src/main.cpp
-    src/ui.cpp
+if(WIN32)
+    add_executable(lantern WIN32 src/main.cpp src/ui.cpp)
+else()
+    add_executable(lantern src/main.cpp src/ui.cpp)
+endif()
+target_link_libraries(lantern PRIVATE
+    lantern_transfer
+    SDL3::SDL3-static
+    SDL3_ttf::SDL3_ttf
 )
-target_link_libraries(lantern PRIVATE lantern_transfer SDL3::SDL3-static)
 
 if(BUILD_TESTING)
     add_executable(transfer_tests tests/transfer_tests.cpp)
