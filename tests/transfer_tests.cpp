@@ -156,6 +156,48 @@ int main() {
                 read_file(downloads / "empty.bin").empty() &&
                 read_file(downloads / unicode_source.filename()) == unicode_payload,
                 "Downloaded content mismatch.");
+        // Pause twice, check the flushed file and ensure the listener is free.
+        lantern::DownloadControl control;
+        std::filesystem::path active;
+        std::uint64_t written = 0;
+        int pauses = 0;
+        control.location = [&](const auto& path) { active = path; };
+        control.pause_requested = [&] { return written > 0 && pauses < 2; };
+        control.wait_for_resume = [&](std::stop_token) {
+            require(active.extension() == ".part" && std::filesystem::file_size(active) == written,
+                    "Paused file missing or not flushed.");
+            require(lantern::list_files("127.0.0.1", port, {}).size() == 3,
+                    "Pause blocked other clients.");
+            ++pauses;
+        };
+        lantern::download_file("127.0.0.1", port, files[0], downloads, {},
+            [&](auto done, auto) {
+                require(done >= written, "Resume reset progress.");
+                written = done;
+            }, {}, control);
+        require(pauses == 2 && active == downloads / "sample (2).bin" &&
+                read_file(active) == payload, "Resumed download or final location incorrect.");
+
+        std::stop_source cancel;
+        control.pause_requested = [] { return true; };
+        control.wait_for_resume = [&](std::stop_token) { cancel.request_stop(); };
+        lantern::download_file("127.0.0.1", port, files[0], downloads, cancel.get_token(),
+                               {}, {}, control);
+        require(!std::filesystem::exists(active), "Cancelled download left temporary file.");
+
+        const auto original_time = std::filesystem::last_write_time(source);
+        control.wait_for_resume = [&](std::stop_token) {
+            std::filesystem::last_write_time(source, original_time + std::chrono::seconds(10));
+        };
+        bool changed_rejected = false;
+        try {
+            lantern::download_file("127.0.0.1", port, files[0], downloads, {}, {}, {}, control);
+        } catch (const std::runtime_error& error) {
+            changed_rejected = std::string(error.what()).find("源文件已变化") != std::string::npos;
+        }
+        require(changed_rejected && !std::filesystem::exists(active),
+                "Source change did not invalidate the download.");
+
         auto rejected = [&](const lantern::RemoteFile& file) {
             try {
                 lantern::download_file("127.0.0.1", port, file, downloads, {}, {}, {});

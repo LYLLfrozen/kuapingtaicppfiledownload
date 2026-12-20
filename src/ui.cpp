@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
@@ -39,9 +40,9 @@ struct Meter {
 
     void update(std::uint64_t bytes, std::uint64_t size) {
         activity = Clock::now();
-        if (bytes == 0) {
+        if (bytes == 0 || complete || failed || bytes < done || start == Clock::time_point{}) {
             start = last = activity;
-            sample = 0;
+            sample = bytes;
             rate = 0;
             complete = failed = false;
         }
@@ -70,6 +71,9 @@ struct AppState {
     std::string port = std::to_string(default_port);
     Field active_field = Field::address;
     bool select_all = false, busy = false, listening = false;
+    bool downloading = false, pause_requested = false, paused = false;
+    std::condition_variable_any resume;
+    std::filesystem::path download_path;
     SharedFiles shares;
     bool share_received = true;
     std::vector<RemoteFile> files;
@@ -85,6 +89,7 @@ constexpr SDL_FRect file_box{114, 163, 460, 38}, browse_button{690, 163, 100, 38
 constexpr SDL_FRect send_button{802, 163, 110, 38};
 constexpr SDL_FRect share_button{470, 14, 94, 34}, folder_button{572, 14, 110, 34};
 constexpr SDL_FRect auto_button{690, 14, 142, 34}, clear_button{840, 14, 96, 34};
+constexpr SDL_FRect pause_button{166,492,74,32}, reveal_button{248,492,124,32};
 constexpr int visible_rows = 4;
 constexpr SDL_Color muted{151,172,196,255}, bright{229,239,252,255}, blue{105,188,255,255},
                     green{74,217,179,255}, panel{23,35,51,255}, line{43,60,81,255},
@@ -378,6 +383,10 @@ void render(SDL_Renderer* r, TextRenderer& text, AppState& s) {
         text.draw(x+264,578,(m.complete ? "平均 " : "")+units(speed)+"/s",accent);
     };
     meter(24,"上传 / 下载",s.task,blue);
+    if (s.downloading && !s.task.complete)
+        button(pause_button, s.paused ? "继续" : s.pause_requested ? "暂停中" : "暂停",
+               s.paused, !s.pause_requested || s.paused);
+    button(reveal_button, "显示位置");
     meter(486,"接收 / 对外共享",s.service,green);
 #ifdef __APPLE__
     text.draw(28,638,"保存位置  ~/received",muted);
@@ -387,6 +396,29 @@ void render(SDL_Renderer* r, TextRenderer& text, AppState& s) {
     text.draw(242,638,"手动共享 " + std::to_string(s.shares.size()) + " 项",muted);
     text.draw(400,638,s.share_received ? "接收目录自动共享中，局域网内其他人可下载。"
                                       : "接收目录自动共享已关闭。仅在可信网络中共享。",muted);
+}
+
+bool reveal_download(const std::filesystem::path& file, const std::filesystem::path& directory) {
+    std::error_code ec;
+    const bool select = !file.empty() && std::filesystem::is_regular_file(file, ec);
+    const auto path = std::filesystem::absolute(select ? file : directory, ec);
+    if (ec) return false;
+#ifdef __APPLE__
+    const char* args[] = {"/usr/bin/open", select ? "-R" : path.c_str(),
+                          select ? path.c_str() : nullptr, nullptr};
+#elif defined(_WIN32)
+    const auto bytes = path.u8string();
+    const auto target = std::string(select ? "/select," : "") +
+                        std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const char* args[] = {"explorer.exe", target.c_str(), nullptr};
+#else
+    const auto folder = select ? path.parent_path() : path;
+    const char* args[] = {"xdg-open", folder.c_str(), nullptr};
+#endif
+    SDL_Process* process = SDL_CreateProcess(args, false);
+    if (!process) return false;
+    SDL_DestroyProcess(process);
+    return true;
 }
 
 struct Dialog {
@@ -444,6 +476,9 @@ void begin(AppState& s, std::jthread& worker, Job job, RemoteFile remote = {}) {
         return;
     }
     s.busy = true;
+    s.downloading = job == Job::download;
+    s.pause_requested = s.paused = false;
+    if (s.downloading) s.download_path.clear();
     if (job == Job::list) {
         s.offset = 0;
         s.files.clear();
@@ -486,8 +521,30 @@ void begin(AppState& s, std::jthread& worker, Job job, RemoteFile remote = {}) {
                     send_file(address,port,path_from_utf8(file),stop,progress,{});
                     result = "上传完成  " + name;
                 } else {
+                    DownloadControl control;
+                    control.location = [&](const std::filesystem::path& path) {
+                        std::lock_guard lock(s.mutex);
+                        s.download_path = path;
+                    };
+                    control.pause_requested = [&] {
+                        std::lock_guard lock(s.mutex);
+                        return s.pause_requested;
+                    };
+                    control.wait_for_resume = [&](std::stop_token token) {
+                        std::unique_lock lock(s.mutex);
+                        const auto since = Clock::now();
+                        s.paused = true;
+                        s.task.rate = 0;
+                        s.task.status = "已暂停  " + name;
+                        s.resume.wait(lock, token, [&] { return !s.pause_requested; });
+                        s.paused = false;
+                        s.task.last = Clock::now();
+                        s.task.start += s.task.last - since;
+                        s.task.sample = s.task.done;
+                        s.task.status = "继续下载中  " + name;
+                    };
                     download_file(address,port,remote,s.directory,stop,progress,
-                                  [&](const std::string& message) { result = message; });
+                                  [&](const std::string& message) { result = message; }, control);
                 }
                 std::lock_guard lock(s.mutex);
                 s.task.status = result;
@@ -497,11 +554,13 @@ void begin(AppState& s, std::jthread& worker, Job job, RemoteFile remote = {}) {
             std::lock_guard lock(s.mutex);
             if (job == Job::list) s.hint = std::string("获取失败，请检查对方版本和地址。") + error.what();
             else {
+                if (s.downloading) s.download_path.clear();
                 s.task.status = error.what();
                 s.task.failed = true;
             }
         }
         std::lock_guard lock(s.mutex);
+        s.downloading = s.paused = s.pause_requested = false;
         s.busy = false;
     });
 }
@@ -653,7 +712,16 @@ int run_app() {
                        event.button.button == SDL_BUTTON_LEFT) {
                 auto hit = [&](SDL_FRect box) { return contains(box,event.button.x,event.button.y); };
                 s.select_all = false;
-                if (hit(address_box)) s.active_field = Field::address;
+                if (hit(reveal_button)) {
+                    if (!reveal_download(s.download_path, s.directory)) s.hint = "无法打开下载位置";
+                } else if (hit(pause_button) && s.downloading && !s.task.complete) {
+                    if (s.paused) {
+                        s.pause_requested = false;
+                        s.resume.notify_all();
+                    } else {
+                        s.pause_requested = true;
+                    }
+                } else if (hit(address_box)) s.active_field = Field::address;
                 else if (hit(port_box)) s.active_field = Field::port;
                 else if (hit(file_box)) s.active_field = Field::file;
                 else if (hit(browse_button) || hit(share_button)) {

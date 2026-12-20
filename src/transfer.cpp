@@ -356,12 +356,16 @@ void send_entry(NativeSocket socket, const RemoteFile& file, std::stop_token sto
 
 void write_file_data(NativeSocket socket, std::ifstream& input, const RemoteFile& file,
                      std::stop_token stop, const ProgressCallback& on_progress,
-                     const StatusCallback& on_status) {
+                     const StatusCallback& on_status, std::uint64_t offset = 0,
+                     const std::uint64_t* revision = nullptr) {
     const auto file_size = file.size;
-    send_entry(socket, file, stop);
-    if (on_progress) on_progress(0, file_size);
+    if (offset && !input.seekg(static_cast<std::streamoff>(offset)))
+        throw std::runtime_error("无法定位续传位置。");
+    send_entry(socket, file, stop, revision ? "LFT2" : "LFT1");
+    if (revision) send_header(socket, "POS2", 0, *revision, stop);
+    if (on_progress) on_progress(offset, file_size);
     std::vector<char> buffer(buffer_size);
-    std::uint64_t completed = 0;
+    std::uint64_t completed = offset;
     while (completed < file_size) {
         if (stop.stop_requested()) {
             if (on_status) {
@@ -405,7 +409,9 @@ void write_file_data(NativeSocket socket, std::ifstream& input, const RemoteFile
 
 void save_file(NativeSocket socket, const RemoteFile& entry,
                const std::filesystem::path& output_directory, std::stop_token stop,
-               const ProgressCallback& on_progress, const StatusCallback& on_status) {
+               const ProgressCallback& on_progress, const StatusCallback& on_status,
+               const DownloadControl& control = {},
+               const std::function<NativeSocket(std::uint64_t, const std::filesystem::path&)>& reconnect = {}) {
     const auto& incoming_name = entry.name;
     const auto file_size = entry.size;
     const auto filename = path_from_utf8_impl(incoming_name);
@@ -417,7 +423,7 @@ void save_file(NativeSocket socket, const RemoteFile& entry,
     static std::atomic_uint64_t next_id{0};
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto temporary = output_directory /
-        (".lantern-" + std::to_string(stamp) + "-" + std::to_string(next_id++) + ".part");
+        ((reconnect ? "Lantern-" : ".lantern-") + std::to_string(stamp) + "-" + std::to_string(next_id++) + ".part");
     struct RemoveTemporary {
         std::filesystem::path path;
         bool keep = false;
@@ -433,6 +439,7 @@ void save_file(NativeSocket socket, const RemoteFile& entry,
     if (!output) {
         throw std::runtime_error("无法创建接收文件，请检查磁盘空间和目录权限。");
     }
+    if (control.location) control.location(temporary);
     if (on_status) {
         on_status("正在接收：" + incoming_name);
     }
@@ -440,6 +447,12 @@ void save_file(NativeSocket socket, const RemoteFile& entry,
     std::vector<char> buffer(buffer_size);
     std::uint64_t completed = 0;
     while (completed < file_size) {
+        if (control.pause_requested && control.wait_for_resume && control.pause_requested() && reconnect) {
+            output.flush();
+            if (!output) throw std::runtime_error("暂停时写入磁盘失败。");
+            socket = reconnect(completed, temporary);
+            if (stop.stop_requested()) return;
+        }
         const auto amount = static_cast<std::size_t>(
             std::min<std::uint64_t>(buffer.size(), file_size - completed));
         if (!receive_exact(socket, buffer.data(), amount, stop)) {
@@ -468,6 +481,7 @@ void save_file(NativeSocket socket, const RemoteFile& entry,
         std::filesystem::rename(temporary, destination);
     }
     cleanup.keep = true;
+    if (control.location) control.location(destination);
     const char acknowledgement = 1;
     if (!send_all(socket, &acknowledgement, 1, stop)) {
         if (on_status) {
@@ -562,10 +576,18 @@ void receive_one(NativeSocket listener,
         return;
     }
     const bool listing = verb(header) == "LST1";
-    if (!listing && verb(header) != "GET1") {
+    const bool resumable = verb(header) == "GET2";
+    if (!listing && !resumable && verb(header) != "GET1") {
         throw std::runtime_error("不支持的请求。");
     }
-    const auto request = listing ? RemoteFile{} : read_entry(socket, header, stop, "GET1");
+    const auto request = listing ? RemoteFile{} : read_entry(socket, header, stop, verb(header));
+    std::uint64_t offset = 0;
+    if (resumable) {
+        const auto pos = read_header(socket, stop);
+        offset = read_u64(pos.data() + 8);
+        if (verb(pos) != "POS2" || offset > request.size)
+            throw std::runtime_error("无效的续传位置。");
+    }
     std::vector<RemoteFile> entries;
     // Only local selections supply paths. Never resolve a peer-supplied path.
     for (const auto& [path, name] : expand_shares(shares ? shares() : SharedFiles{}, stop)) {
@@ -583,7 +605,13 @@ void receive_one(NativeSocket listener,
             std::ifstream input(path, std::ios::binary);
             if (!input) break;
             if (on_status) on_status("正在提供：" + name);
-            write_file_data(socket, input, request, stop, on_progress, on_status);
+            std::uint64_t revision = 0;
+            if (resumable) {
+                revision = static_cast<std::uint64_t>(std::filesystem::last_write_time(path)
+                                                      .time_since_epoch().count());
+            }
+            write_file_data(socket, input, request, stop, on_progress, on_status,
+                            offset, resumable ? &revision : nullptr);
             return;
         }
     }
@@ -644,16 +672,60 @@ std::vector<RemoteFile> list_files(const std::string& address, std::uint16_t por
 
 void download_file(const std::string& address, std::uint16_t port, const RemoteFile& file,
                    const std::filesystem::path& directory, std::stop_token stop,
-                   ProgressCallback progress, StatusCallback status) {
+                   ProgressCallback progress, StatusCallback status, const DownloadControl& control) {
     SocketRuntime runtime;
-    const auto connection = connect_to(address, port);
-    const auto socket = connection.get();
-    send_entry(socket, file, stop, "GET1");
-    const auto entry = read_entry(socket, read_header(socket, stop), stop);
-    if (entry.name != file.name || entry.size != file.size) {
-        throw std::runtime_error("远端文件信息已变化，请刷新。");
+    Socket connection;
+    bool modern = control.pause_requested && control.wait_for_resume;
+    std::uint64_t revision = 0;
+    auto request = [&](std::uint64_t offset, bool first) {
+        connection = connect_to(address, port);
+        auto socket = connection.get();
+        send_entry(socket, file, stop, modern ? "GET2" : "GET1");
+        if (modern) send_header(socket, "POS2", 0, offset, stop);
+        const auto entry = read_entry(socket, read_header(socket, stop), stop,
+                                      modern ? "LFT2" : "LFT1");
+        if (entry.name != file.name || entry.size != file.size)
+            throw std::runtime_error("远端文件信息已变化，请刷新。");
+        if (modern) {
+            const auto pos = read_header(socket, stop);
+            const auto stamp = read_u64(pos.data() + 8);
+            if (verb(pos) != "POS2" || (!first && stamp != revision))
+                throw std::runtime_error("暂停期间源文件已变化，请重新下载。");
+            revision = stamp;
+        }
+    };
+    try {
+        request(0, true);
+    } catch (const std::runtime_error&) {
+        if (!modern || stop.stop_requested()) throw;
+        // Older peers only implement GET1.
+        connection = Socket{};
+        modern = false;
+        request(0, true);
     }
-    save_file(socket, entry, directory, stop, progress, status);
+    auto resume = [&](std::uint64_t offset, const std::filesystem::path& partial) {
+        connection = Socket{};
+        control.wait_for_resume(stop);
+        if (stop.stop_requested()) return invalid_socket;
+        if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(partial)) ||
+            std::filesystem::file_size(partial) != offset)
+            throw std::runtime_error("临时文件已变化，请重新下载。");
+        request(offset, false);
+        if (!modern && offset) {
+            // A legacy peer must replay the prefix. Verify it before appending.
+            std::ifstream saved(partial, std::ios::binary);
+            std::vector<char> local(buffer_size), remote(buffer_size);
+            while (offset) {
+                const auto n = std::min<std::uint64_t>(offset, buffer_size);
+                if (!receive_exact(connection.get(), remote.data(), n, stop)) return invalid_socket;
+                if (!saved.read(local.data(), n) || !std::equal(local.begin(), local.begin()+n, remote.begin()))
+                    throw std::runtime_error("源文件已变化，请重新下载。");
+                offset -= n;
+            }
+        }
+        return connection.get();
+    };
+    save_file(connection.get(), file, directory, stop, progress, status, control, resume);
 }
 
 void run_receiver(const std::filesystem::path& output_directory,

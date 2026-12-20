@@ -35,9 +35,16 @@ inline constexpr std::size_t max_shares = 4096;
 
 std::vector<RemoteFile> list_files(const std::string& address, std::uint16_t port,
                                    std::stop_token stop);
+struct DownloadControl {
+    std::function<bool()> pause_requested;
+    std::function<void(std::stop_token)> wait_for_resume;
+    std::function<void(const std::filesystem::path&)> location;
+};
+
 void download_file(const std::string& address, std::uint16_t port, const RemoteFile& file,
                    const std::filesystem::path& directory, std::stop_token stop,
-                   ProgressCallback progress, StatusCallback status);
+                   ProgressCallback progress, StatusCallback status,
+                   const DownloadControl& control = {});
 
 void run_receiver(const std::filesystem::path& output_directory,
                   std::uint16_t port,
