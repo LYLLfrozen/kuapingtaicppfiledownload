@@ -26,13 +26,14 @@ enum class Field {
 
 struct AppState {
     std::mutex mutex;
-    std::string address = "192.168.1.10";
+    std::string address;
     std::string port = std::to_string(default_port);
     std::string file;
     std::string status = "正在启动接收服务...";
     std::uint64_t progress_done = 0;
     std::uint64_t progress_total = 0;
     Field active_field = Field::address;
+    bool select_all = false;
     std::atomic<bool> sending = false;
 };
 
@@ -188,8 +189,14 @@ std::string truncate_utf8(std::string value, std::size_t max_bytes) {
 void draw_field(SDL_Renderer* renderer, TextRenderer& text, AppState& state,
                 Field field, const SDL_FRect& bounds) {
     const auto focused = state.active_field == field;
+    const auto selected = focused && state.select_all;
     fill_rect(renderer, bounds, focused ? SDL_Color{30, 45, 62, 255}
                                         : SDL_Color{21, 31, 44, 255});
+    if (selected) {
+        fill_rect(renderer, {bounds.x + 7.0F, bounds.y + 5.0F,
+                             bounds.w - 14.0F, bounds.h - 10.0F},
+                  {42, 75, 105, 255});
+    }
     SDL_FRect border = bounds;
     set_color(renderer, focused ? SDL_Color{64, 170, 239, 255}
                                 : SDL_Color{56, 70, 87, 255});
@@ -205,8 +212,11 @@ void draw_field(SDL_Renderer* renderer, TextRenderer& text, AppState& state,
         value.erase(0, start);
     }
     text.draw(bounds.x + 10.0F, bounds.y + 12.0F,
-              value.empty() ? (field == Field::file ? "选择文件，或直接输入文件路径……" : "")
-                            : value,
+              value.empty()
+                  ? (field == Field::file
+                         ? "选择文件，或直接输入文件路径……"
+                         : field == Field::address ? "请输入接收方 IPv4 地址" : "")
+                  : value,
               value.empty() ? SDL_Color{119, 137, 156, 255}
                             : SDL_Color{235, 241, 247, 255});
 }
@@ -231,6 +241,7 @@ void render(SDL_Renderer* renderer, TextRenderer& text, AppState& state) {
     text.draw(54.0F, 249.0F, "发送文件", {110, 199, 255, 255});
     text.draw(54.0F, 278.0F, "接收方 IPv4 地址");
     text.draw(470.0F, 278.0F, "端口");
+    text.draw(650.0F, 278.0F, "可修改；Ctrl+A 全选替换", {150, 166, 184, 255});
     draw_field(renderer, text, state, Field::address, address_box);
     draw_field(renderer, text, state, Field::port, port_box);
     text.draw(54.0F, 361.0F, "待发送文件");
@@ -342,6 +353,11 @@ void begin_send(AppState& state, std::jthread& sender) {
         set_status(state, "请先选择要发送的文件。");
         return;
     }
+    if (address.empty()) {
+        state.sending = false;
+        set_status(state, "请输入接收方 IPv4 地址。");
+        return;
+    }
 
     set_status(state, "正在连接接收方……");
     sender = std::jthread([&state, address = std::move(address),
@@ -446,11 +462,20 @@ int run_app() {
                                              : state->active_field == Field::port
                                                    ? Field::file
                                                    : Field::address;
+                    state->select_all = false;
+                } else if ((event.key.mod & SDL_KMOD_CTRL) &&
+                           event.key.key == SDLK_A) {
+                    std::lock_guard lock(state->mutex);
+                    state->select_all = true;
                 } else if ((event.key.mod & SDL_KMOD_CTRL) &&
                            event.key.key == SDLK_V) {
                     if (char* clipboard = SDL_GetClipboardText()) {
                         std::lock_guard lock(state->mutex);
                         auto& value = active_value(*state);
+                        if (state->select_all) {
+                            value.clear();
+                            state->select_all = false;
+                        }
                         const auto max_length = state->active_field == Field::file ? 4096U : 64U;
                         value.append(clipboard, std::min<std::size_t>(
                                                     std::char_traits<char>::length(clipboard),
@@ -460,7 +485,13 @@ int run_app() {
                     }
                 } else if (event.key.key == SDLK_BACKSPACE) {
                     std::lock_guard lock(state->mutex);
-                    remove_last_utf8_character(active_value(*state));
+                    auto& value = active_value(*state);
+                    if (state->select_all) {
+                        value.clear();
+                        state->select_all = false;
+                    } else {
+                        remove_last_utf8_character(value);
+                    }
                 } else if (event.key.key == SDLK_RETURN &&
                            state->active_field == Field::file) {
                     begin_send(*state, sender);
@@ -468,6 +499,10 @@ int run_app() {
             } else if (event.type == SDL_EVENT_TEXT_INPUT) {
                 std::lock_guard lock(state->mutex);
                 auto& value = active_value(*state);
+                if (state->select_all) {
+                    value.clear();
+                    state->select_all = false;
+                }
                 const auto max_length = state->active_field == Field::file ? 4096U : 64U;
                 if (value.size() < max_length) {
                     value.append(event.text.text,
@@ -493,6 +528,7 @@ int run_app() {
                 } else if (contains(send_button, x, y)) {
                     begin_send(*state, sender);
                 }
+                state->select_all = false;
             }
         }
 
