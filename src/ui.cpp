@@ -5,7 +5,8 @@
 #include <SDL3_ttf/SDL_ttf.h>
 
 #include <algorithm>
-#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -25,24 +26,87 @@ enum class Field {
     file
 };
 
-struct AppState {
-    std::mutex mutex;
-    std::string address;
-    std::string port = std::to_string(default_port);
-    std::string file;
-    std::string status = "正在启动接收服务...";
-    std::uint64_t progress_done = 0;
-    std::uint64_t progress_total = 0;
-    Field active_field = Field::address;
-    bool select_all = false;
-    std::atomic<bool> sending = false;
+
+using Clock = std::chrono::steady_clock;
+
+struct Meter {
+    std::string status;
+    std::uint64_t done = 0, total = 0, sample = 0;
+    Clock::time_point start{}, last{}, activity{};
+    double rate = 0;
+    bool complete = false;
+    bool failed = false;
+
+    void update(std::uint64_t bytes, std::uint64_t size) {
+        activity = Clock::now();
+        if (bytes == 0) {
+            start = last = activity;
+            sample = 0;
+            rate = 0;
+            complete = failed = false;
+        }
+        done = bytes;
+        total = size;
+        double seconds = std::chrono::duration<double>(activity - last).count();
+        if (seconds >= 0.25) {
+            rate = (done - sample) / seconds;
+            last = activity;
+            sample = done;
+        }
+    }
+
+    void finish() {
+        complete = true;
+        rate = done / std::max(0.001, std::chrono::duration<double>(Clock::now() - start).count());
+    }
 };
 
-constexpr SDL_FRect address_box{54.0F, 300.0F, 400.0F, 42.0F};
-constexpr SDL_FRect port_box{470.0F, 300.0F, 150.0F, 42.0F};
-constexpr SDL_FRect file_box{54.0F, 382.0F, 650.0F, 42.0F};
-constexpr SDL_FRect browse_button{720.0F, 382.0F, 176.0F, 42.0F};
-constexpr SDL_FRect send_button{54.0F, 458.0F, 170.0F, 48.0F};
+enum class Job { list, upload, download };
+
+struct AppState {
+    std::mutex mutex;
+    std::filesystem::path directory = "received";
+    std::string address, file;
+    std::string port = std::to_string(default_port);
+    Field active_field = Field::address;
+    bool select_all = false, busy = false, listening = false;
+    SharedFiles shares;
+    std::vector<RemoteFile> files;
+    int offset = 0;
+    std::string hint = "输入目标 IP 后获取对方共享的文件";
+    Meter task{"等待上传或下载"}, service{"正在启动接收服务…"};
+    std::string checked_path, file_size;
+};
+
+constexpr SDL_FRect address_box{114, 83, 334, 38}, port_box{510, 83, 106, 38};
+constexpr SDL_FRect list_button{636, 83, 276, 38};
+constexpr SDL_FRect file_box{114, 163, 460, 38}, browse_button{690, 163, 100, 38};
+constexpr SDL_FRect send_button{802, 163, 110, 38};
+constexpr SDL_FRect share_button{648, 14, 174, 34}, clear_button{832, 14, 104, 34};
+constexpr int visible_rows = 4;
+constexpr SDL_Color muted{151,172,196,255}, bright{229,239,252,255}, blue{105,188,255,255},
+                    green{74,217,179,255}, panel{23,35,51,255}, line{43,60,81,255},
+                    danger{255,142,135,255};
+
+std::string units(double value) {
+    const char* suffix[] = {"B","KiB","MiB","GiB","TiB","PiB","EiB"};
+    int i = 0;
+    while (value >= 1024 && i < 6) {
+        value /= 1024;
+        ++i;
+    }
+    char result[48];
+    std::snprintf(result, sizeof(result), i ? "%.2f %s" : "%.0f %s", value, suffix[i]);
+    return result;
+}
+
+std::string file_type(const std::string& name) {
+    const auto pos = name.rfind('.');
+    if (!pos || pos == name.npos || pos + 1 == name.size()) return "文件";
+    auto ext = name.substr(pos + 1);
+    for (char& c : ext) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+    return ext;
+}
 
 void set_color(SDL_Renderer* renderer, SDL_Color color) {
     SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
@@ -98,6 +162,17 @@ public:
         SDL_RenderTexture(renderer_, item->second.texture, nullptr, &destination);
     }
 
+    void fit(float x, float y, int width, const std::string& value, SDL_Color color = bright) {
+        size_t n = 0;
+        if (TTF_MeasureString(font_, value.c_str(), value.size(), width, nullptr, &n)
+            && n < value.size()) {
+            TTF_MeasureString(font_, value.c_str(), value.size(), width - 20, nullptr, &n);
+            draw(x, y, value.substr(0, n) + "…", color);
+        } else {
+            draw(x, y, value, color);
+        }
+    }
+
     void release_textures() {
         clear();
     }
@@ -141,145 +216,12 @@ TTF_Font* open_ui_font() {
 
     for (const auto& path : candidates) {
         if (std::filesystem::exists(path)) {
-            if (TTF_Font* font = TTF_OpenFont(path.string().c_str(), 17.0F)) {
+            if (TTF_Font* font = TTF_OpenFont(path.string().c_str(), 16.0F)) {
                 return font;
             }
         }
     }
     return nullptr;
-}
-
-std::string field_value(AppState& state, Field field) {
-    std::lock_guard lock(state.mutex);
-    switch (field) {
-    case Field::address:
-        return state.address;
-    case Field::port:
-        return state.port;
-    case Field::file:
-        return state.file;
-    }
-    return {};
-}
-
-void set_status(AppState& state, const std::string& value) {
-    std::lock_guard lock(state.mutex);
-    state.status = value;
-}
-
-void set_progress(AppState& state, std::uint64_t done, std::uint64_t total) {
-    std::lock_guard lock(state.mutex);
-    state.progress_done = done;
-    state.progress_total = total;
-}
-
-std::string truncate_utf8(std::string value, std::size_t max_bytes) {
-    if (value.size() <= max_bytes) {
-        return value;
-    }
-    auto length = max_bytes - 3;
-    while (length > 0 &&
-           (static_cast<unsigned char>(value[length]) & 0xC0) == 0x80) {
-        --length;
-    }
-    value.resize(length);
-    value += "...";
-    return value;
-}
-
-void draw_field(SDL_Renderer* renderer, TextRenderer& text, AppState& state,
-                Field field, const SDL_FRect& bounds) {
-    const auto focused = state.active_field == field;
-    const auto selected = focused && state.select_all;
-    fill_rect(renderer, bounds, focused ? SDL_Color{30, 45, 62, 255}
-                                        : SDL_Color{21, 31, 44, 255});
-    if (selected) {
-        fill_rect(renderer, {bounds.x + 7.0F, bounds.y + 5.0F,
-                             bounds.w - 14.0F, bounds.h - 10.0F},
-                  {42, 75, 105, 255});
-    }
-    SDL_FRect border = bounds;
-    set_color(renderer, focused ? SDL_Color{64, 170, 239, 255}
-                                : SDL_Color{56, 70, 87, 255});
-    SDL_RenderRect(renderer, &border);
-
-    auto value = field_value(state, field);
-    if (value.size() > 72) {
-        auto start = value.size() - 72;
-        while (start < value.size() &&
-               (static_cast<unsigned char>(value[start]) & 0xC0) == 0x80) {
-            ++start;
-        }
-        value.erase(0, start);
-    }
-    text.draw(bounds.x + 10.0F, bounds.y + 12.0F,
-              value.empty()
-                  ? (field == Field::file
-                         ? "选择文件，或直接输入文件路径……"
-                         : field == Field::address ? "请输入接收方 IPv4 地址" : "")
-                  : value,
-              value.empty() ? SDL_Color{119, 137, 156, 255}
-                            : SDL_Color{235, 241, 247, 255});
-}
-
-void render(SDL_Renderer* renderer, TextRenderer& text, AppState& state) {
-    fill_rect(renderer, {0.0F, 0.0F, 960.0F, 620.0F}, {13, 20, 29, 255});
-    text.draw(36.0F, 30.0F, "灯笼 · 局域网文件传输", {110, 199, 255, 255});
-    text.draw(36.0F, 58.0F, "无需服务器，轻松传输局域网文件", {150, 166, 184, 255});
-
-    fill_rect(renderer, {36.0F, 112.0F, 888.0F, 104.0F}, {22, 32, 45, 255});
-    text.draw(54.0F, 128.0F, "接收文件", {110, 199, 255, 255});
-    std::string status;
-    {
-        std::lock_guard lock(state.mutex);
-        status = state.status;
-    }
-    text.draw(54.0F, 157.0F, truncate_utf8(status, 96));
-#ifdef __APPLE__
-    constexpr auto receive_hint = "接收文件保存至 ~/received。请告知发送方本机局域网 IPv4 地址。";
-#else
-    constexpr auto receive_hint = "接收文件保存至 ./received。请告知发送方本机局域网 IPv4 地址。";
-#endif
-    text.draw(54.0F, 185.0F, receive_hint,
-              {150, 166, 184, 255});
-
-    fill_rect(renderer, {36.0F, 232.0F, 888.0F, 330.0F}, {22, 32, 45, 255});
-    text.draw(54.0F, 249.0F, "发送文件", {110, 199, 255, 255});
-    text.draw(54.0F, 278.0F, "接收方 IPv4 地址");
-    text.draw(470.0F, 278.0F, "端口");
-    text.draw(650.0F, 278.0F, "可修改；Ctrl+A 全选替换", {150, 166, 184, 255});
-    draw_field(renderer, text, state, Field::address, address_box);
-    draw_field(renderer, text, state, Field::port, port_box);
-    text.draw(54.0F, 361.0F, "待发送文件");
-    draw_field(renderer, text, state, Field::file, file_box);
-
-    fill_rect(renderer, browse_button, {42, 57, 75, 255});
-    text.draw(browse_button.x + 60.0F, browse_button.y + 11.0F, "浏览");
-    fill_rect(renderer, send_button, {19, 122, 191, 255});
-    text.draw(send_button.x + 60.0F, send_button.y + 15.0F, "发送");
-
-    std::uint64_t done = 0;
-    std::uint64_t total = 0;
-    bool sending = false;
-    {
-        std::lock_guard lock(state.mutex);
-        done = state.progress_done;
-        total = state.progress_total;
-        status = state.status;
-    }
-    sending = state.sending.load();
-    const float fraction = total == 0 ? 0.0F :
-        std::min(1.0F, static_cast<float>(done) / static_cast<float>(total));
-    fill_rect(renderer, {250.0F, 473.0F, 630.0F, 16.0F}, {37, 49, 64, 255});
-    fill_rect(renderer, {250.0F, 473.0F, 630.0F * fraction, 16.0F},
-              {38, 178, 133, 255});
-    text.draw(250.0F, 501.0F,
-              truncate_utf8(sending ? status : (status.empty() ? "就绪" : status), 96),
-              {173, 189, 205, 255});
-
-    text.draw(36.0F, 584.0F,
-              "提示：请允许防火墙开放 TCP 45987；仅在可信任的局域网内使用。",
-              {119, 137, 156, 255});
 }
 
 bool contains(const SDL_FRect& rect, float x, float y) {
@@ -311,76 +253,237 @@ void remove_last_utf8_character(std::string& value) {
     value.erase(start);
 }
 
-void on_file_selected(void* userdata, const char* const* filelist, int) {
-    std::unique_ptr<std::shared_ptr<AppState>> state_holder(
-        static_cast<std::shared_ptr<AppState>*>(userdata));
-    auto& state = **state_holder;
-    std::lock_guard lock(state.mutex);
-    if (filelist == nullptr) {
-        state.status = std::string("文件选择失败：") + SDL_GetError();
+SDL_FRect download_button(int row) {
+    return {822, 303.0F + row * 40, 90, 32};
+}
+
+constexpr SDL_FRect previous{752, 232, 76, 30}, next{836, 232, 76, 30};
+
+void render(SDL_Renderer* r, TextRenderer& text, AppState& s) {
+    float mx, my;
+    SDL_GetMouseState(&mx, &my);
+    auto button = [&](SDL_FRect b, std::string label, bool primary = false, bool enabled = true) {
+        const bool hover = enabled && contains(b, mx, my);
+        fill_rect(r, b, !enabled ? line : primary ?
+            (hover ? SDL_Color{42,132,243,255} : SDL_Color{26,105,211,255}) :
+            (hover ? SDL_Color{57,85,116,255} : SDL_Color{35,54,77,255}));
+        const auto width = SDL_utf8strlen(label.c_str()) * 16;
+        text.draw(b.x + (b.w - width) / 2, b.y + b.h / 2 - 11, label, enabled ? bright : muted);
+    };
+    auto field = [&](SDL_FRect box, Field id, const std::string& value, const char* hint) {
+        const bool focus = id == s.active_field;
+        fill_rect(r, box, focus && s.select_all ? SDL_Color{41,80,122,255} : SDL_Color{13,24,39,255});
+        set_color(r, focus ? blue : line);
+        SDL_RenderRect(r, &box);
+        auto display = value;
+        if (id == Field::file && !value.empty()) {
+            // Keep the filename visible while editing long paths.
+            auto start = value.size();
+            for (int i = 0; start && i < 25; ++i) {
+                --start;
+                while (start && (value[start] & 0xc0) == 0x80) --start;
+            }
+            if (start) display = "…" + value.substr(start);
+        }
+        text.fit(box.x + 12, box.y + 8, int(box.w) - 24, value.empty() ? hint : display,
+                 value.empty() ? muted : bright);
+    };
+
+    fill_rect(r, {0,0,960,680}, {12,21,34,255});
+    // Paired arrows mark the two directions of a transfer.
+    for (int d : {-1, 1}) {
+        set_color(r, d == 1 ? blue : green);
+        float x = 40 + d * 13, y = 31 - d * 6;
+        for (int i = 0; i < 3; ++i) {
+            SDL_RenderLine(r, x - d * 25, y+i, x, y+i);
+            SDL_RenderLine(r, x, y+i, x-d*6, y+i-d*6);
+        }
+    }
+    text.draw(68,20,"灯笼   /   局域网文件传输");
+    text.draw(308,20,s.listening ? "●  正在监听  45987" : "●  未监听", s.listening ? green : danger);
+    button(share_button, "选择共享文件");
+    button(clear_button, "取消共享", false, !s.shares.empty());
+    text.draw(515,20,"已共享 " + std::to_string(s.shares.size()) + " 项", muted);
+
+    fill_rect(r,{24,64,912,76},panel);
+    text.draw(44,91,"目标 IP",muted);
+    field(address_box,Field::address,s.address,"输入对方的 IPv4 地址");
+    text.draw(462,91,"端口",muted);
+    field(port_box,Field::port,s.port,"端口");
+    button(list_button,"获取远端文件",true,!s.busy);
+
+    fill_rect(r,{24,148,912,68},panel);
+    text.draw(44,171,"本地文件",muted);
+    field(file_box,Field::file,s.file,"选择文件或输入路径");
+    text.fit(584,171,104,s.file_size,muted);
+    button(browse_button,"浏览");
+    button(send_button,"上传",true,!s.busy);
+
+    fill_rect(r,{24,226,912,248},panel);
+    text.draw(44,236,"远端文件",blue);
+    text.fit(144,236,498,s.hint,muted);
+    if (!s.files.empty()) {
+        const int pages = (int(s.files.size()) + visible_rows - 1) / visible_rows;
+        text.draw(646,236,std::to_string(s.offset / visible_rows + 1) + " / " +
+                  std::to_string(pages),muted);
+    }
+    button(previous,"上一页",false,s.offset > 0);
+    button(next,"下一页",false,s.offset + visible_rows < int(s.files.size()));
+    fill_rect(r,{25,268,910,32},{29,44,62,255});
+    text.draw(48,273,"文件名",muted);
+    text.draw(506,273,"类型",muted);
+    text.draw(656,273,"大小",muted);
+    text.draw(851,273,"操作",muted);
+    if (s.files.empty()) {
+        text.draw(341,369,"对方主动共享的文件会显示在这里",muted);
+    }
+    for (int i = 0; i < visible_rows && s.offset+i < int(s.files.size()); ++i) {
+        const auto& f = s.files[s.offset+i];
+        const float y = 308 + i * 40;
+        if (contains({25,y-8,910,40},mx,my)) fill_rect(r,{25,y-8,910,40},{29,48,69,255});
+        fill_rect(r,{48,y+3,3,17},blue);
+        text.fit(62,y,428,f.name);
+        text.fit(506,y,134,file_type(f.name),muted);
+        text.draw(656,y,units(f.size));
+        button(download_button(i),"下载",false,!s.busy);
+        fill_rect(r,{44,y+31,868,1},line);
+    }
+    auto meter = [&](float x, const char* label, const Meter& m, SDL_Color accent) {
+        fill_rect(r,{x,486,450,134},panel);
+        const double fraction = m.complete ? 1.0 : m.total ? double(m.done)/m.total : 0;
+        text.draw(x+18,498,label,accent);
+        text.draw(x+370,498,std::to_string(int(fraction*100))+"%",accent);
+        text.fit(x+18,526,414,m.status,m.failed ? danger : bright);
+        fill_rect(r,{x+18,558,414,6},line);
+        if (fraction > 0) fill_rect(r,{x+18,558,float(414*fraction),6},accent);
+        const double speed = !m.complete && (m.failed || Clock::now()-m.activity > std::chrono::seconds(1))
+                             ? 0 : m.rate;
+        text.draw(x+18,578,units(m.done)+" / "+units(m.total),muted);
+        text.draw(x+264,578,(m.complete ? "平均 " : "")+units(speed)+"/s",accent);
+    };
+    meter(24,"上传 / 下载",s.task,blue);
+    meter(486,"接收 / 对外共享",s.service,green);
+#ifdef __APPLE__
+    text.draw(28,638,"保存位置  ~/received",muted);
+#else
+    text.draw(28,638,"保存位置  ./received",muted);
+#endif
+    text.draw(368,638,"共享文件可被局域网内其他人下载，请仅在可信网络中使用。",muted);
+}
+
+struct Dialog {
+    std::shared_ptr<AppState> state;
+    bool sharing;
+};
+
+void SDLCALL on_file_selected(void* userdata, const char* const* paths, int) {
+    std::unique_ptr<Dialog> dialog(static_cast<Dialog*>(userdata));
+    auto& s = *dialog->state;
+    std::lock_guard lock(s.mutex);
+    if (!paths) {
+        s.hint = "无法打开文件选择器";
         return;
     }
-    if (filelist[0] != nullptr) {
-        state.file = filelist[0];
+    if (!*paths) return;
+    if (!dialog->sharing) {
+        s.file = paths[0];
+        return;
+    }
+    try {
+        SharedFiles selected;
+        for (; *paths; ++paths) {
+            auto path = path_from_utf8(*paths);
+            if (selected.size() >= max_shares ||
+                !std::filesystem::is_regular_file(std::filesystem::symlink_status(path)) ||
+                std::any_of(selected.begin(), selected.end(), [&](const auto& p) {
+                    return p.filename() == path.filename();
+                })) {
+                s.hint = "共享未更改，请选择最多 4096 个不同名的普通文件";
+                return;
+            }
+            selected.push_back(std::move(path));
+        }
+        s.shares = std::move(selected);
+        s.hint = "本机共享列表已更新，对方可刷新查看";
+    } catch (const std::exception&) {
+        s.hint = "无法读取所选文件，共享未更改";
     }
 }
 
-void begin_send(AppState& state, std::jthread& sender) {
-    if (state.sending.exchange(true)) {
-        set_status(state, "当前已有文件正在发送。");
+void begin(AppState& s, std::jthread& worker, Job job, RemoteFile remote = {}) {
+    if (s.busy) return;
+    int port = 0;
+    if (s.port.size() <= 5 && s.port.find_first_not_of("0123456789") == s.port.npos) {
+        for (char c : s.port) port = port * 10 + c - '0';
+    }
+    if (s.address.empty() || port < 1 || port > 65535) {
+        s.hint = "请输入目标 IPv4 地址和有效端口（1–65535）";
         return;
     }
-
-    std::string address;
-    std::string port_text;
-    std::string file;
-    {
-        std::lock_guard lock(state.mutex);
-        address = state.address;
-        port_text = state.port;
-        file = state.file;
-        state.progress_done = 0;
-        state.progress_total = 0;
+    if (job == Job::upload && s.file.empty()) {
+        s.hint = "请先选择要上传的文件";
+        return;
     }
-    unsigned long port_value = 0;
-    try {
-        std::size_t parsed = 0;
-        port_value = std::stoul(port_text, &parsed);
-        if (parsed != port_text.size() || port_value == 0 || port_value > 65535) {
-            throw std::invalid_argument("port");
+    s.busy = true;
+    if (job == Job::list) {
+        s.offset = 0;
+        s.files.clear();
+        s.hint = "正在获取共享列表…";
+    } else {
+        s.task = Meter{"正在连接 " + s.address + "…"};
+        s.task.total = remote.size;
+        if (job == Job::upload) {
+            try {
+                s.task.total = std::filesystem::file_size(path_from_utf8(s.file));
+            } catch (const std::exception&) {
+                s.task.status = "无法读取本地文件，请检查路径";
+                s.task.failed = true;
+                s.busy = false;
+                return;
+            }
         }
-    } catch (const std::exception&) {
-        state.sending = false;
-        set_status(state, "端口号必须在 1 到 65535 之间。");
-        return;
     }
-    if (file.empty()) {
-        state.sending = false;
-        set_status(state, "请先选择要发送的文件。");
-        return;
-    }
-    if (address.empty()) {
-        state.sending = false;
-        set_status(state, "请输入接收方 IPv4 地址。");
-        return;
-    }
-
-    set_status(state, "正在连接接收方……");
-    sender = std::jthread([&state, address = std::move(address),
-                           port = static_cast<std::uint16_t>(port_value),
-                           file = path_from_utf8(file)](std::stop_token stop) {
+    worker = std::jthread([&s, job, port, remote, address=s.address, file=s.file](std::stop_token stop) {
+        auto progress = [&](std::uint64_t done, std::uint64_t total) {
+            std::lock_guard lock(s.mutex);
+            s.task.update(done,total);
+        };
         try {
-            send_file(address, port, file, stop,
-                      [&state](std::uint64_t done, std::uint64_t total) {
-                          set_progress(state, done, total);
-                      },
-                      [&state](const std::string& message) {
-                          set_status(state, message);
-                      });
+            if (job == Job::list) {
+                auto files = list_files(address,port,stop);
+                std::lock_guard lock(s.mutex);
+                s.files = std::move(files);
+                s.hint = s.files.empty() ? "对方尚未共享文件" :
+                         "共 " + std::to_string(s.files.size()) + " 项";
+            } else {
+                auto name = job == Job::download ? remote.name :
+                            file.substr(file.find_last_of("/\\") + 1);
+                {
+                    std::lock_guard lock(s.mutex);
+                    s.task.status = (job == Job::upload ? "上传中  " : "下载中  ") + name;
+                }
+                std::string result;
+                if (job == Job::upload) {
+                    send_file(address,port,path_from_utf8(file),stop,progress,{});
+                    result = "上传完成  " + name;
+                } else {
+                    download_file(address,port,remote,s.directory,stop,progress,
+                                  [&](const std::string& message) { result = message; });
+                }
+                std::lock_guard lock(s.mutex);
+                s.task.status = result;
+                if (!stop.stop_requested()) s.task.finish();
+            }
         } catch (const std::exception& error) {
-            set_status(state, std::string("发送失败：") + error.what());
+            std::lock_guard lock(s.mutex);
+            if (job == Job::list) s.hint = std::string("获取失败，请检查对方版本和地址。") + error.what();
+            else {
+                s.task.status = error.what();
+                s.task.failed = true;
+            }
         }
-        state.sending = false;
+        std::lock_guard lock(s.mutex);
+        s.busy = false;
     });
 }
 
@@ -413,7 +516,7 @@ int run_app() {
         return 1;
     }
 
-    SDL_Window* window = SDL_CreateWindow("灯笼 - 局域网文件传输", 960, 620, 0);
+    SDL_Window* window = SDL_CreateWindow("灯笼 - 局域网文件传输", 960, 680, 0);
     if (window == nullptr) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "启动失败",
                                  (std::string("无法创建程序窗口：") + SDL_GetError()).c_str(),
@@ -438,115 +541,133 @@ int run_app() {
     TextRenderer text(renderer, font);
     auto state = std::make_shared<AppState>();
     SDL_StartTextInput(window);
+#ifdef __APPLE__
+    if (const auto* home = SDL_GetUserFolder(SDL_FOLDER_HOME)) {
+        state->directory = path_from_utf8(home) / "received";
+    }
+#endif
     std::jthread receiver([state](std::stop_token stop) {
         try {
-            std::filesystem::path directory = "received";
-#ifdef __APPLE__
-            const char* home = SDL_GetUserFolder(SDL_FOLDER_HOME);
-            if (!home) {
-                throw std::runtime_error(SDL_GetError());
-            }
-            directory = std::filesystem::path(home) / directory;
-#endif
-            run_receiver(directory, default_port, stop,
-                         [state](std::uint64_t done, std::uint64_t total) {
-                             set_progress(*state, done, total);
-                         },
-                         [state](const std::string& message) {
-                             set_status(*state, message);
-                         });
+            run_receiver(state->directory, default_port, stop,
+                [&](std::uint64_t done, std::uint64_t total) {
+                    std::lock_guard lock(state->mutex);
+                    state->service.update(done,total);
+                },
+                [&](const std::string& message) {
+                    std::lock_guard lock(state->mutex);
+                    auto& m = state->service;
+                    if (!state->listening) {
+                        state->listening = true;
+                        m.status = "等待对方上传或下载";
+                    } else {
+                        m.status = message;
+                        if (message.starts_with("已保存") || message == "传输完成。") m.finish();
+                        if (message.starts_with("传输失败")) {
+                            m.failed = true;
+                            m.complete = false;
+                        }
+                    }
+                },
+                [&] {
+                    std::lock_guard lock(state->mutex);
+                    return state->shares;
+                });
         } catch (const std::exception& error) {
-            set_status(*state, std::string("接收服务启动失败：") + error.what());
+            std::lock_guard lock(state->mutex);
+            state->listening = false;
+            state->service = Meter{error.what()};
+            state->service.failed = true;
         }
     });
     std::jthread sender;
+    auto& s = *state;
+    auto page = [&](int direction) {
+        const int offset = s.offset + direction * visible_rows;
+        if (offset >= 0 && offset < int(s.files.size())) s.offset = offset;
+    };
+    auto edit = [&](const char* input) {
+        if (s.busy) return;
+        auto& value = active_value(s);
+        if (s.select_all) value.clear();
+        s.select_all = false;
+        if (!input) remove_last_utf8_character(value);
+        else if (value.size() + SDL_strlen(input) <= (s.active_field == Field::file ? 4096 : 64))
+            value += input;
+        if (s.active_field != Field::file) {
+            s.files.clear();
+            s.offset = 0;
+            s.hint = "按回车或点击获取远端文件";
+        }
+    };
     bool running = true;
     while (running) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            std::unique_lock lock(s.mutex);
             if (event.type == SDL_EVENT_QUIT) {
                 running = false;
             } else if (event.type == SDL_EVENT_KEY_DOWN) {
-                if (event.key.key == SDLK_ESCAPE) {
-                    running = false;
-                } else if (event.key.key == SDLK_TAB) {
-                    std::lock_guard lock(state->mutex);
-                    state->active_field = state->active_field == Field::address
-                                             ? Field::port
-                                             : state->active_field == Field::port
-                                                   ? Field::file
-                                                   : Field::address;
-                    state->select_all = false;
-                } else if ((event.key.mod & SDL_KMOD_CTRL) &&
-                           event.key.key == SDLK_A) {
-                    std::lock_guard lock(state->mutex);
-                    state->select_all = true;
-                } else if ((event.key.mod & SDL_KMOD_CTRL) &&
-                           event.key.key == SDLK_V) {
-                    if (char* clipboard = SDL_GetClipboardText()) {
-                        std::lock_guard lock(state->mutex);
-                        auto& value = active_value(*state);
-                        if (state->select_all) {
-                            value.clear();
-                            state->select_all = false;
-                        }
-                        const auto max_length = state->active_field == Field::file ? 4096U : 64U;
-                        value.append(clipboard, std::min<std::size_t>(
-                                                    std::char_traits<char>::length(clipboard),
-                                                    max_length - std::min<std::size_t>(
-                                                                     max_length, value.size())));
-                        SDL_free(clipboard);
+                const auto key = event.key.key;
+                const bool ctrl = event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI);
+                if (key == SDLK_ESCAPE) running = false;
+                else if (key == SDLK_TAB) {
+                    s.active_field = Field((int(s.active_field)+1)%3);
+                    s.select_all = false;
+                } else if (ctrl && key == SDLK_A) s.select_all = true;
+                else if (ctrl && key == SDLK_V) {
+                    if (char* clip = SDL_GetClipboardText()) {
+                        edit(clip);
+                        SDL_free(clip);
                     }
-                } else if (event.key.key == SDLK_BACKSPACE) {
-                    std::lock_guard lock(state->mutex);
-                    auto& value = active_value(*state);
-                    if (state->select_all) {
-                        value.clear();
-                        state->select_all = false;
-                    } else {
-                        remove_last_utf8_character(value);
-                    }
-                } else if (event.key.key == SDLK_RETURN &&
-                           state->active_field == Field::file) {
-                    begin_send(*state, sender);
-                }
+                } else if (key == SDLK_BACKSPACE) edit(nullptr);
+                else if (key == SDLK_RETURN) begin(s,sender,s.active_field == Field::file ? Job::upload : Job::list);
+                else if (key == SDLK_PAGEUP) page(-1);
+                else if (key == SDLK_PAGEDOWN) page(1);
             } else if (event.type == SDL_EVENT_TEXT_INPUT) {
-                std::lock_guard lock(state->mutex);
-                auto& value = active_value(*state);
-                if (state->select_all) {
-                    value.clear();
-                    state->select_all = false;
-                }
-                const auto max_length = state->active_field == Field::file ? 4096U : 64U;
-                if (value.size() < max_length) {
-                    value.append(event.text.text,
-                                 std::min<std::size_t>(
-                                     std::char_traits<char>::length(event.text.text),
-                                     max_length - value.size()));
-                }
+                edit(event.text.text);
+            } else if (event.type == SDL_EVENT_MOUSE_WHEEL && event.wheel.y != 0) {
+                page(event.wheel.y < 0 ? 1 : -1);
             } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
                        event.button.button == SDL_BUTTON_LEFT) {
-                const float x = event.button.x;
-                const float y = event.button.y;
-                if (contains(address_box, x, y)) {
-                    state->active_field = Field::address;
-                } else if (contains(port_box, x, y)) {
-                    state->active_field = Field::port;
-                } else if (contains(file_box, x, y)) {
-                    state->active_field = Field::file;
-                } else if (contains(browse_button, x, y)) {
-                    static const SDL_DialogFileFilter filters[] = {{"所有文件", "*"}};
-                    SDL_ShowOpenFileDialog(
-                        on_file_selected, new std::shared_ptr<AppState>(state), window,
-                        filters, 1, nullptr, false);
-                } else if (contains(send_button, x, y)) {
-                    begin_send(*state, sender);
+                auto hit = [&](SDL_FRect box) { return contains(box,event.button.x,event.button.y); };
+                s.select_all = false;
+                if (hit(address_box)) s.active_field = Field::address;
+                else if (hit(port_box)) s.active_field = Field::port;
+                else if (hit(file_box)) s.active_field = Field::file;
+                else if (hit(browse_button) || hit(share_button)) {
+                    const bool sharing = hit(share_button);
+                    lock.unlock();
+                    SDL_ShowOpenFileDialog(on_file_selected, new Dialog{state,sharing},
+                                           window,nullptr,0,nullptr,sharing);
+                } else if (hit(clear_button)) {
+                    s.shares.clear();
+                    s.hint = "已停止接受新的共享下载请求";
+                } else if (hit(list_button)) begin(s,sender,Job::list);
+                else if (hit(send_button)) begin(s,sender,Job::upload);
+                else if (hit(previous)) page(-1);
+                else if (hit(next)) page(1);
+                else {
+                    for (int i = 0; i < visible_rows && s.offset+i < int(s.files.size()); ++i) {
+                        if (hit(download_button(i))) begin(s,sender,Job::download,s.files[s.offset+i]);
+                    }
                 }
-                state->select_all = false;
             }
         }
-
-        render(renderer, text, *state);
+        {
+            std::lock_guard lock(s.mutex);
+            if (s.checked_path != s.file) {
+                s.checked_path = s.file;
+                s.file_size.clear();
+                if (!s.file.empty()) {
+                    try {
+                        s.file_size = units(std::filesystem::file_size(path_from_utf8(s.file)));
+                    } catch (const std::exception&) {
+                        s.file_size = "未找到";
+                    }
+                }
+            }
+            render(renderer,text,s);
+        }
         SDL_RenderPresent(renderer);
         SDL_Delay(16);
     }

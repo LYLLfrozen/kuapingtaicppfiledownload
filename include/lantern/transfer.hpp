@@ -1,6 +1,6 @@
 #pragma once
 
-#include <atomic>
+#include <vector>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -24,10 +24,26 @@ void send_file(const std::string& ipv4_address,
                ProgressCallback on_progress,
                StatusCallback on_status);
 
+struct RemoteFile {
+    std::string name;
+    std::uint64_t size;
+};
+
+using SharedFiles = std::vector<std::filesystem::path>;
+using ShareProvider = std::function<SharedFiles()>;
+inline constexpr std::size_t max_shares = 4096;
+
+std::vector<RemoteFile> list_files(const std::string& address, std::uint16_t port,
+                                   std::stop_token stop);
+void download_file(const std::string& address, std::uint16_t port, const RemoteFile& file,
+                   const std::filesystem::path& directory, std::stop_token stop,
+                   ProgressCallback progress, StatusCallback status);
+
 void run_receiver(const std::filesystem::path& output_directory,
                   std::uint16_t port,
                   std::stop_token stop,
                   ProgressCallback on_progress,
-                  StatusCallback on_status);
+                  StatusCallback on_status,
+                  ShareProvider shares = {});
 
 } // namespace lantern

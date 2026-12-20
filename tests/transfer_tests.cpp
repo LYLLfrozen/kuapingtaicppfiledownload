@@ -1,5 +1,6 @@
 #include "lantern/transfer.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -76,6 +77,8 @@ int main() {
         int saved_count = 0;
         std::string receiver_error;
 
+        std::atomic_bool sharing{true};
+        write_file(input_directory / "private.txt", {'x'});
         std::jthread receiver([&](std::stop_token stop) {
             try {
                 lantern::run_receiver(
@@ -94,6 +97,9 @@ int main() {
                             receiver_error = status;
                         }
                         changed.notify_all();
+                    }, [&] {
+                        return sharing.load() ? lantern::SharedFiles{source, empty_source, unicode_source}
+                                              : lantern::SharedFiles{};
                     });
             } catch (const std::exception& error) {
                 std::lock_guard lock(mutex);
@@ -124,6 +130,43 @@ int main() {
                     "Receiver did not finish all incoming files.");
             require(receiver_error.empty(), receiver_error);
         }
+
+        const auto files = lantern::list_files("127.0.0.1", port, {});
+        require(files.size() == 3 && files[0].name == "sample.bin" &&
+                files[0].size == payload.size() && files[1].size == 0 &&
+                files[2].name == "sample-文件.bin", "Invalid shared list.");
+        const auto downloads = temp.path / "downloads";
+        std::uint64_t previous = 0;
+        int events = 0;
+        lantern::download_file("127.0.0.1", port, files[0], downloads, {},
+            [&](auto done, auto total) {
+                require(total == payload.size() && done >= previous && done <= total,
+                        "Invalid download progress.");
+                previous = done;
+                ++events;
+            }, {});
+        require(previous == payload.size() && events > 2, "Missing progress.");
+        for (const auto& file : files) {
+            lantern::download_file("127.0.0.1", port, file, downloads, {}, {}, {});
+        }
+        require(read_file(downloads / "sample.bin") == payload &&
+                read_file(downloads / "sample (1).bin") == payload &&
+                read_file(downloads / "empty.bin").empty() &&
+                read_file(downloads / unicode_source.filename()) == unicode_payload,
+                "Downloaded content mismatch.");
+        auto rejected = [&](const lantern::RemoteFile& file) {
+            try {
+                lantern::download_file("127.0.0.1", port, file, downloads, {}, {}, {});
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+            return false;
+        };
+        require(rejected({"private.txt", 1}), "Unshared file exposed.");
+        require(rejected({"sample.bin", 1}), "Stale size accepted.");
+        sharing = false;
+        require(lantern::list_files("127.0.0.1", port, {}).empty() && rejected(files[0]),
+                "Revoked share still accessible.");
 
         receiver.request_stop();
         receiver.join();

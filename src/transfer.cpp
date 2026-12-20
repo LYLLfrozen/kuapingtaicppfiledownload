@@ -5,6 +5,8 @@
 #include <chrono>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <atomic>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -126,7 +128,8 @@ std::string socket_error(const char* operation) {
 #endif
 }
 
-bool wait_for_socket(NativeSocket socket, bool writing, std::stop_token stop) {
+bool wait_for_socket(NativeSocket socket, bool writing, std::stop_token stop, bool listener = false) {
+    const auto start = std::chrono::steady_clock::now();
     while (!stop.stop_requested()) {
         fd_set read_set;
         fd_set write_set;
@@ -148,6 +151,9 @@ bool wait_for_socket(NativeSocket socket, bool writing, std::stop_token stop) {
 #endif
         if (ready > 0) {
             return true;
+        }
+        if (!listener && std::chrono::steady_clock::now() - start > std::chrono::seconds(30)) {
+            throw std::runtime_error("网络等待超时。");
         }
         if (ready < 0) {
             throw std::runtime_error(socket_error("等待网络套接字失败"));
@@ -272,59 +278,145 @@ std::filesystem::path unique_destination(const std::filesystem::path& folder,
     throw std::runtime_error("无法为接收文件分配未占用的文件名。");
 }
 
-void receive_one(NativeSocket listener,
-                const std::filesystem::path& output_directory,
-                std::stop_token stop,
-                const ProgressCallback& on_progress,
-                const StatusCallback& on_status) {
-    if (!wait_for_socket(listener, false, stop)) {
+Socket connect_to(const std::string& ipv4_address, std::uint16_t port) {
+    Socket connection(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (!connection) {
+        throw std::runtime_error(socket_error("创建网络套接字失败"));
+    }
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    if (inet_pton(AF_INET, ipv4_address.c_str(), &address.sin_addr) != 1) {
+        throw std::runtime_error("请输入有效的 IPv4 地址。");
+    }
+    if (connect(connection.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        throw std::runtime_error(socket_error("连接接收方失败"));
+    }
+
+    return connection;
+}
+
+// All messages use the original 16-byte envelope: verb, name length/count, byte size.
+using Header = std::array<char, 16>;
+
+void send_header(NativeSocket socket, std::string_view verb, std::uint32_t count,
+                 std::uint64_t size, std::stop_token stop) {
+    Header header{};
+    std::copy_n(verb.data(), 4, header.data());
+    write_u32(header.data() + 4, count);
+    write_u64(header.data() + 8, size);
+    if (!send_all(socket, header.data(), header.size(), stop)) {
+        throw std::runtime_error("请求已取消。");
+    }
+}
+
+Header read_header(NativeSocket socket, std::stop_token stop) {
+    Header header{};
+    if (!receive_exact(socket, header.data(), header.size(), stop)) {
+        throw std::runtime_error("请求已取消。");
+    }
+    return header;
+}
+
+std::string_view verb(const Header& header) {
+    return {header.data(), 4};
+}
+
+bool valid_name(std::string_view name) {
+    return !name.empty() && name.size() <= max_filename_size &&
+           name.back() != '.' && name.back() != ' ' &&
+           name.find_first_of("/\\:") == name.npos &&
+           std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32; });
+}
+
+RemoteFile read_entry(NativeSocket socket, const Header& header, std::stop_token stop,
+                      std::string_view expected = "LFT1") {
+    const auto length = read_u32(header.data() + 4);
+    if (verb(header) != expected || !length || length > max_filename_size) {
+        throw std::runtime_error("文件已变化或取消共享，请刷新列表。");
+    }
+    std::string name(length, '\0');
+    if (!receive_exact(socket, name.data(), length, stop) || !valid_name(name)) {
+        throw std::runtime_error("无效的文件名。");
+    }
+    return {name, read_u64(header.data() + 8)};
+}
+
+void send_entry(NativeSocket socket, const RemoteFile& file, std::stop_token stop,
+                std::string_view command = "LFT1") {
+    if (!valid_name(file.name)) {
+        throw std::runtime_error("文件名无效。");
+    }
+    send_header(socket, command, static_cast<std::uint32_t>(file.name.size()), file.size, stop);
+    if (!send_all(socket, file.name.data(), file.name.size(), stop)) {
+        throw std::runtime_error("请求已取消。");
+    }
+}
+
+void write_file_data(NativeSocket socket, std::ifstream& input, const RemoteFile& file,
+                     std::stop_token stop, const ProgressCallback& on_progress,
+                     const StatusCallback& on_status) {
+    const auto file_size = file.size;
+    send_entry(socket, file, stop);
+    if (on_progress) on_progress(0, file_size);
+    std::vector<char> buffer(buffer_size);
+    std::uint64_t completed = 0;
+    while (completed < file_size) {
+        if (stop.stop_requested()) {
+            if (on_status) {
+                on_status("传输已取消。");
+            }
+            return;
+        }
+        const auto amount = static_cast<std::size_t>(
+            std::min<std::uint64_t>(buffer.size(), file_size - completed));
+        input.read(buffer.data(), static_cast<std::streamsize>(amount));
+        const auto read = input.gcount();
+        if (read <= 0) {
+            throw std::runtime_error("传输过程中读取所选文件失败。");
+        }
+        if (!send_all(socket, buffer.data(), static_cast<std::size_t>(read), stop)) {
+            if (on_status) {
+                on_status("传输已取消。");
+            }
+            return;
+        }
+        completed += static_cast<std::uint64_t>(read);
+        if (on_progress) {
+            on_progress(completed, file_size);
+        }
+    }
+
+    char acknowledgement = 0;
+    if (!receive_exact(socket, &acknowledgement, 1, stop)) {
+        if (on_status) {
+            on_status("传输已取消。");
+        }
         return;
     }
+    if (acknowledgement != 1) {
+        throw std::runtime_error("接收方未确认文件已保存。");
+    }
+    if (on_status) {
+        on_status("传输完成。");
+    }
+}
 
-    sockaddr_in peer{};
-#ifdef _WIN32
-    int peer_size = sizeof(peer);
-#else
-    socklen_t peer_size = sizeof(peer);
-#endif
-    Socket client(accept(listener, reinterpret_cast<sockaddr*>(&peer), &peer_size));
-    if (!client) {
-        throw std::runtime_error(socket_error("接受网络连接失败"));
-    }
-
-    std::array<char, 16> header{};
-    if (!receive_exact(client.get(), header.data(), header.size(), stop)) {
-        return;
-    }
-    if (std::string_view(header.data(), 4) != "LFT1") {
-        throw std::runtime_error("发送方使用了不支持的传输协议。");
-    }
-
-    const auto name_size = read_u32(header.data() + 4);
-    const auto file_size = read_u64(header.data() + 8);
-    if (name_size == 0 || name_size > max_filename_size) {
-        throw std::runtime_error("发送方提供的文件名无效。");
-    }
-
-    std::string incoming_name(name_size, '\0');
-    if (!receive_exact(client.get(), incoming_name.data(), incoming_name.size(), stop)) {
-        return;
-    }
-    if (incoming_name.find_first_of("/\\:") != std::string::npos ||
-        incoming_name == "." || incoming_name == ".." ||
-        incoming_name.find('\0') != std::string::npos) {
-        throw std::runtime_error("发送方提供的文件名包含不安全路径。");
-    }
+void save_file(NativeSocket socket, const RemoteFile& entry,
+               const std::filesystem::path& output_directory, std::stop_token stop,
+               const ProgressCallback& on_progress, const StatusCallback& on_status) {
+    const auto& incoming_name = entry.name;
+    const auto file_size = entry.size;
     const auto filename = path_from_utf8_impl(incoming_name);
+    if (filename.has_parent_path() || path_to_utf8(filename) != incoming_name) {
+        throw std::runtime_error("无效的接收文件名。");
+    }
     std::filesystem::create_directories(output_directory);
 
-    const auto destination = unique_destination(output_directory, filename);
-    const auto temp_suffix = std::chrono::steady_clock::now().time_since_epoch().count();
-    auto temporary_name = destination.filename();
-    temporary_name += ".";
-    temporary_name += std::to_string(temp_suffix);
-    temporary_name += ".part";
-    const auto temporary = destination.parent_path() / temporary_name;
+    static std::atomic_uint64_t next_id{0};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto temporary = output_directory /
+        (".lantern-" + std::to_string(stamp) + "-" + std::to_string(next_id++) + ".part");
     struct RemoveTemporary {
         std::filesystem::path path;
         bool keep = false;
@@ -343,12 +435,13 @@ void receive_one(NativeSocket listener,
     if (on_status) {
         on_status("正在接收：" + incoming_name);
     }
+    if (on_progress) on_progress(0, file_size);
     std::vector<char> buffer(buffer_size);
     std::uint64_t completed = 0;
     while (completed < file_size) {
         const auto amount = static_cast<std::size_t>(
             std::min<std::uint64_t>(buffer.size(), file_size - completed));
-        if (!receive_exact(client.get(), buffer.data(), amount, stop)) {
+        if (!receive_exact(socket, buffer.data(), amount, stop)) {
             return;
         }
         output.write(buffer.data(), static_cast<std::streamsize>(amount));
@@ -365,10 +458,17 @@ void receive_one(NativeSocket listener,
         throw std::runtime_error("保存接收文件失败。");
     }
 
-    std::filesystem::rename(temporary, destination);
+    // The listener and a foreground download may finish the same name together.
+    static std::mutex commit_mutex;
+    std::filesystem::path destination;
+    {
+        std::lock_guard lock(commit_mutex);
+        destination = unique_destination(output_directory, filename);
+        std::filesystem::rename(temporary, destination);
+    }
     cleanup.keep = true;
     const char acknowledgement = 1;
-    if (!send_all(client.get(), &acknowledgement, 1, stop)) {
+    if (!send_all(socket, &acknowledgement, 1, stop)) {
         if (on_status) {
             on_status("文件已保存；发送方在收到确认前断开连接。");
         }
@@ -377,6 +477,68 @@ void receive_one(NativeSocket listener,
     if (on_status) {
         on_status("已保存：" + path_to_utf8(destination));
     }
+}
+
+void receive_one(NativeSocket listener,
+                const std::filesystem::path& output_directory,
+                std::stop_token stop,
+                const ProgressCallback& on_progress,
+                const StatusCallback& on_status, const ShareProvider& shares) {
+    if (!wait_for_socket(listener, false, stop, true)) {
+        return;
+    }
+
+    sockaddr_in peer{};
+#ifdef _WIN32
+    int peer_size = sizeof(peer);
+#else
+    socklen_t peer_size = sizeof(peer);
+#endif
+    Socket client(accept(listener, reinterpret_cast<sockaddr*>(&peer), &peer_size));
+    if (!client) {
+        throw std::runtime_error(socket_error("接受网络连接失败"));
+    }
+
+    const auto socket = client.get();
+    const auto header = read_header(socket, stop);
+    if (verb(header) == "LFT1") {
+        save_file(socket, read_entry(socket, header, stop), output_directory,
+                  stop, on_progress, on_status);
+        return;
+    }
+    const bool listing = verb(header) == "LST1";
+    if (!listing && verb(header) != "GET1") {
+        throw std::runtime_error("不支持的请求。");
+    }
+    const auto request = listing ? RemoteFile{} : read_entry(socket, header, stop, "GET1");
+    std::vector<RemoteFile> entries;
+    // Only local selections supply paths. Never resolve a peer-supplied path.
+    for (const auto& path : shares ? shares() : SharedFiles{}) {
+        std::error_code ec;
+        const auto name = path_to_utf8(path.filename());
+        if (!valid_name(name) || (!listing && name != request.name) ||
+            !std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec))) {
+            continue;
+        }
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec) continue;
+        if (listing) {
+            entries.push_back({name, size});
+            if (entries.size() == max_shares) break;
+        } else if (size == request.size) {
+            std::ifstream input(path, std::ios::binary);
+            if (!input) break;
+            if (on_status) on_status("正在提供：" + name);
+            write_file_data(socket, input, request, stop, on_progress, on_status);
+            return;
+        }
+    }
+    if (!listing) {
+        send_header(socket, "ERR1", 0, 0, stop);
+        return;
+    }
+    send_header(socket, "LST1", static_cast<std::uint32_t>(entries.size()), 0, stop);
+    for (const auto& entry : entries) send_entry(socket, entry, stop);
 }
 
 } // namespace
@@ -403,86 +565,49 @@ void send_file(const std::string& ipv4_address,
         throw std::runtime_error("无法打开所选文件。");
     }
 
-    const auto filename = path_to_utf8(file.filename());
-    if (filename.empty() || filename.size() > max_filename_size ||
-        filename.find('\0') != std::string::npos) {
-        throw std::runtime_error("所选文件名为空或过长。");
-    }
+    const auto connection = connect_to(ipv4_address, port);
+    write_file_data(connection.get(), input, {path_to_utf8(file.filename()), file_size},
+                    stop, on_progress, on_status);
+}
 
-    Socket connection(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (!connection) {
-        throw std::runtime_error(socket_error("创建网络套接字失败"));
+std::vector<RemoteFile> list_files(const std::string& address, std::uint16_t port,
+                                   std::stop_token stop) {
+    SocketRuntime runtime;
+    const auto connection = connect_to(address, port);
+    const auto socket = connection.get();
+    send_header(socket, "LST1", 0, 0, stop);
+    const auto header = read_header(socket, stop);
+    const auto count = read_u32(header.data() + 4);
+    if (verb(header) != "LST1" || count > max_shares) {
+        throw std::runtime_error("对方返回了无效的文件列表。");
     }
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    if (inet_pton(AF_INET, ipv4_address.c_str(), &address.sin_addr) != 1) {
-        throw std::runtime_error("请输入有效的 IPv4 地址。");
+    std::vector<RemoteFile> files;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        files.push_back(read_entry(socket, read_header(socket, stop), stop));
     }
-    if (connect(connection.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-        throw std::runtime_error(socket_error("连接接收方失败"));
-    }
+    return files;
+}
 
-    std::array<char, 16> header{};
-    std::copy_n("LFT1", 4, header.data());
-    write_u32(header.data() + 4, static_cast<std::uint32_t>(filename.size()));
-    write_u64(header.data() + 8, file_size);
-    if (!send_all(connection.get(), header.data(), header.size(), stop) ||
-        !send_all(connection.get(), filename.data(), filename.size(), stop)) {
-        if (on_status) {
-            on_status("传输已取消。");
-        }
-        return;
+void download_file(const std::string& address, std::uint16_t port, const RemoteFile& file,
+                   const std::filesystem::path& directory, std::stop_token stop,
+                   ProgressCallback progress, StatusCallback status) {
+    SocketRuntime runtime;
+    const auto connection = connect_to(address, port);
+    const auto socket = connection.get();
+    send_entry(socket, file, stop, "GET1");
+    const auto entry = read_entry(socket, read_header(socket, stop), stop);
+    if (entry.name != file.name || entry.size != file.size) {
+        throw std::runtime_error("远端文件信息已变化，请刷新。");
     }
-
-    std::vector<char> buffer(buffer_size);
-    std::uint64_t completed = 0;
-    while (completed < file_size) {
-        if (stop.stop_requested()) {
-            if (on_status) {
-                on_status("传输已取消。");
-            }
-            return;
-        }
-        const auto amount = static_cast<std::size_t>(
-            std::min<std::uint64_t>(buffer.size(), file_size - completed));
-        input.read(buffer.data(), static_cast<std::streamsize>(amount));
-        const auto read = input.gcount();
-        if (read <= 0) {
-            throw std::runtime_error("传输过程中读取所选文件失败。");
-        }
-        if (!send_all(connection.get(), buffer.data(), static_cast<std::size_t>(read), stop)) {
-            if (on_status) {
-                on_status("传输已取消。");
-            }
-            return;
-        }
-        completed += static_cast<std::uint64_t>(read);
-        if (on_progress) {
-            on_progress(completed, file_size);
-        }
-    }
-
-    char acknowledgement = 0;
-    if (!receive_exact(connection.get(), &acknowledgement, 1, stop)) {
-        if (on_status) {
-            on_status("传输已取消。");
-        }
-        return;
-    }
-    if (acknowledgement != 1) {
-        throw std::runtime_error("接收方未确认文件已保存。");
-    }
-    if (on_status) {
-        on_status("传输完成。");
-    }
+    save_file(socket, entry, directory, stop, progress, status);
 }
 
 void run_receiver(const std::filesystem::path& output_directory,
                   std::uint16_t port,
                   std::stop_token stop,
                   ProgressCallback on_progress,
-                  StatusCallback on_status) {
+                  StatusCallback on_status,
+                  ShareProvider shares) {
     SocketRuntime runtime;
     Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (!listener) {
@@ -527,7 +652,7 @@ void run_receiver(const std::filesystem::path& output_directory,
 
     while (!stop.stop_requested()) {
         try {
-            receive_one(listener.get(), output_directory, stop, on_progress, on_status);
+            receive_one(listener.get(), output_directory, stop, on_progress, on_status, shares);
         } catch (const std::exception& error) {
             if (on_status) {
                 on_status(std::string("传输失败：") + error.what());
