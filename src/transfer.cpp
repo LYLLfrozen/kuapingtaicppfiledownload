@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <thread>
+#include <condition_variable>
 #include <chrono>
 #include <fstream>
 #include <limits>
@@ -197,27 +199,25 @@ bool send_all(NativeSocket socket, const char* data, std::size_t size, std::stop
     return true;
 }
 
+std::size_t receive_some(NativeSocket socket, char* data, std::size_t size, std::stop_token stop) {
+    if (!wait_for_socket(socket, false, stop)) return 0;
+#ifdef _WIN32
+    const int count = ::recv(socket, data, static_cast<int>(
+        std::min<std::size_t>(size, std::numeric_limits<int>::max())), 0);
+#else
+    const auto count = ::recv(socket, data, size, 0);
+#endif
+    if (count == 0) throw std::runtime_error("连接在文件传输完成前已断开。");
+    if (count < 0) throw std::runtime_error(socket_error("接收数据失败"));
+    return static_cast<std::size_t>(count);
+}
+
 bool receive_exact(NativeSocket socket, char* data, std::size_t size, std::stop_token stop) {
     std::size_t received = 0;
     while (received < size) {
-        if (!wait_for_socket(socket, false, stop)) {
-            return false;
-        }
-#ifdef _WIN32
-        const int count = ::recv(socket, data + received,
-                                 static_cast<int>(std::min<std::size_t>(
-                                     size - received, std::numeric_limits<int>::max())),
-                                 0);
-#else
-        const auto count = ::recv(socket, data + received, size - received, 0);
-#endif
-        if (count == 0) {
-            throw std::runtime_error("连接在文件传输完成前已断开。");
-        }
-        if (count < 0) {
-            throw std::runtime_error(socket_error("接收数据失败"));
-        }
-        received += static_cast<std::size_t>(count);
+        const auto count = receive_some(socket, data + received, size - received, stop);
+        if (!count) return false;
+        received += count;
     }
     return true;
 }
@@ -381,6 +381,43 @@ void send_entry(NativeSocket socket, const RemoteFile& file, std::stop_token sto
     }
 }
 
+// Reserve short time slots across all streams in one direction. Waits are
+// interruptible so cancelling a throttled download never waits for the queue.
+class Bandwidth {
+    using Clock = std::chrono::steady_clock;
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    Clock::time_point next{};
+    std::uint64_t rate = 0;
+public:
+    void set(std::uint64_t value) {
+        std::lock_guard lock(mutex);
+        if (value == rate) return;
+        rate = value;
+        next = Clock::now();
+        changed.notify_all();
+    }
+
+    std::size_t chunk(std::size_t wanted) {
+        std::lock_guard lock(mutex);
+        return rate ? std::min<std::uint64_t>(wanted, std::max<std::uint64_t>(1, rate / 32)) : wanted;
+    }
+
+    std::size_t reserve(std::size_t wanted, std::stop_token stop) {
+        std::unique_lock lock(mutex);
+        const auto limit = rate;
+        if (!limit) return wanted;
+        auto bytes = std::min<std::uint64_t>(wanted, std::max<std::uint64_t>(1, limit / 32));
+        next = std::max(next, Clock::now()) +
+               std::chrono::nanoseconds(bytes * 1000000000ULL / limit);
+        const auto deadline = next;
+        changed.wait_until(lock, stop, deadline, [&] { return rate != limit; });
+        return bytes;
+    }
+};
+
+Bandwidth incoming, outgoing;
+
 void write_file_data(NativeSocket socket, std::ifstream& input, const RemoteFile& file,
                      std::stop_token stop, const ProgressCallback& on_progress,
                      const StatusCallback& on_status, std::uint64_t offset = 0,
@@ -400,8 +437,9 @@ void write_file_data(NativeSocket socket, std::ifstream& input, const RemoteFile
             }
             return;
         }
-        const auto amount = static_cast<std::size_t>(
-            std::min<std::uint64_t>(buffer.size(), file_size - completed));
+        const auto amount = outgoing.reserve(
+            std::min<std::uint64_t>(buffer.size(), file_size - completed), stop);
+        if (stop.stop_requested()) return;
         input.read(buffer.data(), static_cast<std::streamsize>(amount));
         const auto read = input.gcount();
         if (read <= 0) {
@@ -480,10 +518,14 @@ void save_file(NativeSocket socket, const RemoteFile& entry,
             socket = reconnect(completed, temporary);
             if (stop.stop_requested()) return;
         }
-        const auto amount = static_cast<std::size_t>(
-            std::min<std::uint64_t>(buffer.size(), file_size - completed));
-        if (!receive_exact(socket, buffer.data(), amount, stop)) {
-            return;
+        // A slow sender may only provide a few bytes at a time. Report those
+        // immediately instead of waiting for a full 256 KiB buffer.
+        const auto capacity = incoming.chunk(std::min<std::uint64_t>(buffer.size(), file_size - completed));
+        const auto amount = receive_some(socket, buffer.data(), capacity, stop);
+        if (!amount) return;
+        for (std::size_t left = amount; left; ) {
+            left -= incoming.reserve(left, stop);
+            if (stop.stop_requested()) return;
         }
         output.write(buffer.data(), static_cast<std::streamsize>(amount));
         if (!output) {
@@ -577,11 +619,12 @@ std::vector<SharedEntry> expand_shares(const SharedFiles& roots, std::stop_token
     return result;
 }
 
-void receive_one(NativeSocket listener,
+void receive_one(NativeSocket listener, std::mutex& accept_mutex,
                 const std::filesystem::path& output_directory,
                 std::stop_token stop,
                 const ProgressCallback& on_progress,
                 const StatusCallback& on_status, const ShareProvider& shares) {
+    std::unique_lock accept_lock(accept_mutex);
     if (!wait_for_socket(listener, false, stop, true)) {
         return;
     }
@@ -593,6 +636,7 @@ void receive_one(NativeSocket listener,
     socklen_t peer_size = sizeof(peer);
 #endif
     Socket client(accept(listener, reinterpret_cast<sockaddr*>(&peer), &peer_size));
+    accept_lock.unlock();
     if (!client) {
         throw std::runtime_error(socket_error("接受网络连接失败"));
     }
@@ -656,6 +700,11 @@ void receive_one(NativeSocket listener,
 
 std::filesystem::path path_from_utf8(std::string_view value) {
     return path_from_utf8_impl(value);
+}
+
+void set_transfer_limits(std::uint64_t download, std::uint64_t upload) {
+    incoming.set(download);
+    outgoing.set(upload);
 }
 
 void send_file(const std::string& ipv4_address,
@@ -853,15 +902,25 @@ void run_receiver(const std::filesystem::path& output_directory,
                   "；接收文件保存至 " + path_to_utf8(output_directory));
     }
 
-    while (!stop.stop_requested()) {
-        try {
-            receive_one(listener.get(), output_directory, stop, on_progress, on_status, shares);
-        } catch (const std::exception& error) {
-            if (on_status) {
-                on_status(std::string("传输失败：") + error.what());
+    // Only accept is serialized. Independent clients can stream concurrently.
+    std::mutex accept_mutex;
+    std::stop_source shutdown;
+    std::stop_callback interrupt(stop, [&] { shutdown.request_stop(); });
+    std::vector<std::jthread> workers;
+    for (int i = 0; i < 8; ++i) {
+        workers.emplace_back([&](std::stop_token worker_stop) {
+            std::stop_callback on_exit(worker_stop, [&] { shutdown.request_stop(); });
+            while (!shutdown.stop_requested()) {
+                try {
+                    receive_one(listener.get(), accept_mutex, output_directory, shutdown.get_token(),
+                                on_progress, on_status, shares);
+                } catch (const std::exception& error) {
+                    if (on_status) on_status(std::string("传输失败：") + error.what());
+                }
             }
-        }
+        });
     }
+    for (auto& worker : workers) worker.join();
 }
 
 } // namespace lantern

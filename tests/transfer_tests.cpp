@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <mutex>
@@ -210,6 +211,51 @@ int main() {
         require(changed_rejected && !std::filesystem::exists(active),
                 "Source change did not invalidate the download.");
 
+        // Both directions are exercised on loopback. The aggregate rate should
+        // be one limit for the two clients, not one independent limit per file.
+        for (bool upload : {true, false}) {
+            const auto dir = temp.path / (upload ? "upload-limit" : "download-limit");
+            constexpr auto rate = 4ULL * 1024 * 1024;
+            lantern::set_transfer_limits(upload ? 0 : rate, upload ? rate : 0);
+            std::atomic<int> started{0};
+            auto transfer = [&] {
+                lantern::download_file("127.0.0.1", port, files[0], dir, {},
+                    [&](auto done, auto) {
+                        if (done != 0) return;
+                        ++started;
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                        while (started < 2 && std::chrono::steady_clock::now() < deadline)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        require(started == 2, "Receiver serialized concurrent downloads.");
+                    }, {});
+            };
+            const auto start = std::chrono::steady_clock::now();
+            auto first = std::async(std::launch::async, transfer);
+            auto second = std::async(std::launch::async, transfer);
+            first.get();
+            second.get();
+            const double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - start).count();
+            lantern::set_transfer_limits(0, 0);
+            std::cout << (upload ? "Upload" : "Download") << " 4 MiB in " << elapsed << "s\n";
+            require(elapsed >= 0.95, "Shared rate limit exceeded.");
+            require(read_file(dir / "sample.bin") == payload &&
+                    read_file(dir / "sample (1).bin") == payload, "Concurrent data mismatch.");
+        }
+
+        // Slow upstreams must report progress before an entire buffer arrives.
+        std::stop_source slow_cancel;
+        lantern::set_transfer_limits(0, 16 * 1024);
+        lantern::download_file("127.0.0.1", port, files[0], cancelled_dir, slow_cancel.get_token(),
+            [&](auto done, auto) {
+                if (done) {
+                    slow_cancel.request_stop();
+                    require(done < 256 * 1024, "Slow transfer stalled until buffer filled.");
+                }
+            }, {});
+        lantern::set_transfer_limits(0, 0);
+        require(slow_cancel.stop_requested() && std::filesystem::is_empty(cancelled_dir),
+                "Throttled transfer not cancelled cleanly.");
         auto rejected = [&](const lantern::RemoteFile& file) {
             try {
                 lantern::download_file("127.0.0.1", port, file, downloads, {}, {}, {});

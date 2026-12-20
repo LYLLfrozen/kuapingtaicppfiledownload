@@ -17,6 +17,9 @@ inline constexpr std::uint16_t default_port = 45987;
 
 std::filesystem::path path_from_utf8(std::string_view value);
 
+// Per-process payload limits, in bytes per second. Zero means unlimited.
+void set_transfer_limits(std::uint64_t download, std::uint64_t upload);
+
 void send_file(const std::string& ipv4_address,
                std::uint16_t port,
                const std::filesystem::path& file,
