@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(LanternTransfer VERSION 0.1.0 LANGUAGES CXX)
+
+include(FetchContent)
+include(CTest)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    SDL3
+    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+    GIT_TAG release-3.2.10
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(SDL3)
+
+add_library(lantern_transfer
+    src/transfer.cpp
+)
+target_include_directories(lantern_transfer PUBLIC include)
+if(WIN32)
+    target_link_libraries(lantern_transfer PRIVATE ws2_32)
+endif()
+
+add_executable(lantern
+    src/main.cpp
+    src/ui.cpp
+)
+target_link_libraries(lantern PRIVATE lantern_transfer SDL3::SDL3-static)
+
+if(BUILD_TESTING)
+    add_executable(transfer_tests tests/transfer_tests.cpp)
+    target_link_libraries(transfer_tests PRIVATE lantern_transfer)
+    add_test(NAME transfer_tests COMMAND transfer_tests)
+    set_tests_properties(transfer_tests PROPERTIES TIMEOUT 30)
+endif()

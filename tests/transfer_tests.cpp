@@ -1,0 +1,146 @@
+#include "lantern/transfer.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+void require(bool condition, const std::string& message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+void write_file(const std::filesystem::path& path, const std::vector<char>& bytes) {
+    std::ofstream output(path, std::ios::binary);
+    require(static_cast<bool>(output), "Could not create test input.");
+    if (!bytes.empty()) {
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    require(static_cast<bool>(output), "Could not write test input.");
+}
+
+std::vector<char> read_file(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    require(static_cast<bool>(input), "Could not open received test file.");
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+struct TemporaryDirectory {
+    std::filesystem::path path;
+
+    ~TemporaryDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
+
+} // namespace
+
+int main() {
+    try {
+        TemporaryDirectory temp{
+            std::filesystem::temp_directory_path() /
+            ("lantern-transfer-test-" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+        const auto input_directory = temp.path / "input";
+        const auto output_directory = temp.path / "received";
+        std::filesystem::create_directories(input_directory);
+
+        const auto source = input_directory / "sample.bin";
+        std::vector<char> payload(2 * 1024 * 1024 + 17);
+        for (std::size_t index = 0; index < payload.size(); ++index) {
+            payload[index] = static_cast<char>((index * 37) & 0xff);
+        }
+        write_file(source, payload);
+        const auto empty_source = input_directory / "empty.bin";
+        write_file(empty_source, {});
+        const auto unicode_source = input_directory / lantern::path_from_utf8("sample-文件.bin");
+        const std::vector<char> unicode_payload{'L', 'A', 'N', 0, '!'};
+        write_file(unicode_source, unicode_payload);
+
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool listening = false;
+        std::uint16_t port = 0;
+        int saved_count = 0;
+        std::string receiver_error;
+
+        std::jthread receiver([&](std::stop_token stop) {
+            try {
+                lantern::run_receiver(
+                    output_directory, 0, stop, {},
+                    [&](const std::string& status) {
+                        std::lock_guard lock(mutex);
+                        constexpr std::string_view prefix = "Listening on port ";
+                        if (status.starts_with(prefix)) {
+                            const auto end = status.find(';', prefix.size());
+                            port = static_cast<std::uint16_t>(
+                                std::stoul(status.substr(prefix.size(), end - prefix.size())));
+                            listening = true;
+                        } else if (status.starts_with("Saved ")) {
+                            ++saved_count;
+                        } else if (status.starts_with("Transfer failed:")) {
+                            receiver_error = status;
+                        }
+                        changed.notify_all();
+                    });
+            } catch (const std::exception& error) {
+                std::lock_guard lock(mutex);
+                receiver_error = error.what();
+                changed.notify_all();
+            }
+        });
+
+        {
+            std::unique_lock lock(mutex);
+            require(changed.wait_for(lock, std::chrono::seconds(5), [&] {
+                        return listening || !receiver_error.empty();
+                    }),
+                    "Receiver did not start listening.");
+            require(receiver_error.empty(), receiver_error);
+        }
+
+        lantern::send_file("127.0.0.1", port, source, {}, {}, {});
+        lantern::send_file("127.0.0.1", port, empty_source, {}, {}, {});
+        lantern::send_file("127.0.0.1", port, source, {}, {}, {});
+        lantern::send_file("127.0.0.1", port, unicode_source, {}, {}, {});
+
+        {
+            std::unique_lock lock(mutex);
+            require(changed.wait_for(lock, std::chrono::seconds(5), [&] {
+                        return saved_count == 4 || !receiver_error.empty();
+                    }),
+                    "Receiver did not finish all incoming files.");
+            require(receiver_error.empty(), receiver_error);
+        }
+
+        receiver.request_stop();
+        receiver.join();
+
+        require(read_file(output_directory / "sample.bin") == payload,
+                "The transferred file contents did not match.");
+        require(read_file(output_directory / "sample (1).bin") == payload,
+                "A repeated filename overwrote or corrupted the existing file.");
+        require(std::filesystem::file_size(output_directory / "empty.bin") == 0,
+                "An empty file was not transferred correctly.");
+        require(read_file(output_directory / lantern::path_from_utf8("sample-文件.bin")) ==
+                    unicode_payload,
+                "The UTF-8 filename or file contents were not preserved.");
+        std::cout << "Transfer integration tests passed.\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "Transfer integration test failed: " << error.what() << '\n';
+        return 1;
+    }
+}

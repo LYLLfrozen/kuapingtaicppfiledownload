@@ -1,0 +1,386 @@
+#include "lantern/transfer.hpp"
+#include "lantern/ui.hpp"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace lantern {
+namespace {
+
+enum class Field {
+    address,
+    port,
+    file
+};
+
+struct AppState {
+    std::mutex mutex;
+    std::string address = "192.168.1.10";
+    std::string port = std::to_string(default_port);
+    std::string file;
+    std::string status = "Receiver is starting...";
+    std::uint64_t progress_done = 0;
+    std::uint64_t progress_total = 0;
+    Field active_field = Field::address;
+    std::atomic<bool> sending = false;
+};
+
+constexpr SDL_FRect address_box{54.0F, 300.0F, 400.0F, 42.0F};
+constexpr SDL_FRect port_box{470.0F, 300.0F, 150.0F, 42.0F};
+constexpr SDL_FRect file_box{54.0F, 382.0F, 650.0F, 42.0F};
+constexpr SDL_FRect browse_button{720.0F, 382.0F, 176.0F, 42.0F};
+constexpr SDL_FRect send_button{54.0F, 458.0F, 170.0F, 48.0F};
+
+void set_color(SDL_Renderer* renderer, SDL_Color color) {
+    SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
+}
+
+void fill_rect(SDL_Renderer* renderer, SDL_FRect rect, SDL_Color color) {
+    set_color(renderer, color);
+    SDL_RenderFillRect(renderer, &rect);
+}
+
+void draw_text(SDL_Renderer* renderer, float x, float y, const std::string& text,
+               SDL_Color color = {220, 229, 239, 255}) {
+    set_color(renderer, color);
+    std::string ascii;
+    ascii.reserve(text.size());
+    for (const unsigned char character : text) {
+        ascii.push_back(character >= 32 && character < 127
+                            ? static_cast<char>(character)
+                            : (character == '\n' ? ' ' : '?'));
+    }
+    SDL_RenderDebugText(renderer, x, y, ascii.c_str());
+}
+
+std::string field_value(AppState& state, Field field) {
+    std::lock_guard lock(state.mutex);
+    switch (field) {
+    case Field::address:
+        return state.address;
+    case Field::port:
+        return state.port;
+    case Field::file:
+        return state.file;
+    }
+    return {};
+}
+
+void set_status(AppState& state, const std::string& value) {
+    std::lock_guard lock(state.mutex);
+    state.status = value;
+}
+
+void set_progress(AppState& state, std::uint64_t done, std::uint64_t total) {
+    std::lock_guard lock(state.mutex);
+    state.progress_done = done;
+    state.progress_total = total;
+}
+
+void draw_field(SDL_Renderer* renderer, AppState& state, Field field,
+                const SDL_FRect& bounds) {
+    const auto focused = state.active_field == field;
+    fill_rect(renderer, bounds, focused ? SDL_Color{30, 45, 62, 255}
+                                        : SDL_Color{21, 31, 44, 255});
+    SDL_FRect border = bounds;
+    set_color(renderer, focused ? SDL_Color{64, 170, 239, 255}
+                                : SDL_Color{56, 70, 87, 255});
+    SDL_RenderRect(renderer, &border);
+
+    auto value = field_value(state, field);
+    constexpr std::size_t visible_characters = 76;
+    if (value.size() > visible_characters) {
+        value.erase(0, value.size() - visible_characters);
+    }
+    draw_text(renderer, bounds.x + 10.0F, bounds.y + 16.0F,
+              value.empty() ? (field == Field::file ? "Choose a file or type its path..." : "")
+                            : value,
+              value.empty() ? SDL_Color{119, 137, 156, 255}
+                            : SDL_Color{235, 241, 247, 255});
+}
+
+void render(SDL_Renderer* renderer, AppState& state) {
+    fill_rect(renderer, {0.0F, 0.0F, 960.0F, 620.0F}, {13, 20, 29, 255});
+    draw_text(renderer, 36.0F, 34.0F, "LANTERN TRANSFER", {110, 199, 255, 255});
+    draw_text(renderer, 36.0F, 58.0F, "Fast file transfer for your local network",
+              {150, 166, 184, 255});
+
+    fill_rect(renderer, {36.0F, 112.0F, 888.0F, 104.0F}, {22, 32, 45, 255});
+    draw_text(renderer, 54.0F, 132.0F, "RECEIVE", {110, 199, 255, 255});
+    std::string status;
+    {
+        std::lock_guard lock(state.mutex);
+        status = state.status;
+    }
+    draw_text(renderer, 54.0F, 161.0F, status);
+    draw_text(renderer, 54.0F, 187.0F,
+              "Files are saved in the ./received folder. Share your LAN IPv4 address with the sender.",
+              {150, 166, 184, 255});
+
+    fill_rect(renderer, {36.0F, 232.0F, 888.0F, 330.0F}, {22, 32, 45, 255});
+    draw_text(renderer, 54.0F, 253.0F, "SEND A FILE", {110, 199, 255, 255});
+    draw_text(renderer, 54.0F, 282.0F, "Receiver IPv4");
+    draw_text(renderer, 470.0F, 282.0F, "Port");
+    draw_field(renderer, state, Field::address, address_box);
+    draw_field(renderer, state, Field::port, port_box);
+    draw_text(renderer, 54.0F, 365.0F, "File to send");
+    draw_field(renderer, state, Field::file, file_box);
+
+    fill_rect(renderer, browse_button, {42, 57, 75, 255});
+    draw_text(renderer, browse_button.x + 43.0F, browse_button.y + 16.0F, "BROWSE");
+    fill_rect(renderer, send_button, {19, 122, 191, 255});
+    draw_text(renderer, send_button.x + 49.0F, send_button.y + 19.0F, "SEND");
+
+    std::uint64_t done = 0;
+    std::uint64_t total = 0;
+    bool sending = false;
+    {
+        std::lock_guard lock(state.mutex);
+        done = state.progress_done;
+        total = state.progress_total;
+        status = state.status;
+    }
+    sending = state.sending.load();
+    const float fraction = total == 0 ? 0.0F :
+        std::min(1.0F, static_cast<float>(done) / static_cast<float>(total));
+    fill_rect(renderer, {250.0F, 473.0F, 630.0F, 16.0F}, {37, 49, 64, 255});
+    fill_rect(renderer, {250.0F, 473.0F, 630.0F * fraction, 16.0F},
+              {38, 178, 133, 255});
+    draw_text(renderer, 250.0F, 505.0F,
+              sending ? status : (status.empty() ? "Ready" : status),
+              {173, 189, 205, 255});
+
+    draw_text(renderer, 36.0F, 590.0F,
+              "Tip: allow Lantern through your firewall on TCP port 45987; use trusted networks only.",
+              {119, 137, 156, 255});
+}
+
+bool contains(const SDL_FRect& rect, float x, float y) {
+    return x >= rect.x && x <= rect.x + rect.w &&
+           y >= rect.y && y <= rect.y + rect.h;
+}
+
+std::string& active_value(AppState& state) {
+    switch (state.active_field) {
+    case Field::address:
+        return state.address;
+    case Field::port:
+        return state.port;
+    case Field::file:
+        return state.file;
+    }
+    return state.file;
+}
+
+void remove_last_utf8_character(std::string& value) {
+    if (value.empty()) {
+        return;
+    }
+    std::size_t start = value.size() - 1;
+    while (start > 0 &&
+           (static_cast<unsigned char>(value[start]) & 0xC0) == 0x80) {
+        --start;
+    }
+    value.erase(start);
+}
+
+void on_file_selected(void* userdata, const char* const* filelist, int) {
+    std::unique_ptr<std::shared_ptr<AppState>> state_holder(
+        static_cast<std::shared_ptr<AppState>*>(userdata));
+    auto& state = **state_holder;
+    std::lock_guard lock(state.mutex);
+    if (filelist == nullptr) {
+        state.status = std::string("File dialog failed: ") + SDL_GetError();
+        return;
+    }
+    if (filelist[0] != nullptr) {
+        state.file = filelist[0];
+    }
+}
+
+void begin_send(AppState& state, std::jthread& sender) {
+    if (state.sending.exchange(true)) {
+        set_status(state, "A send is already in progress.");
+        return;
+    }
+
+    std::string address;
+    std::string port_text;
+    std::string file;
+    {
+        std::lock_guard lock(state.mutex);
+        address = state.address;
+        port_text = state.port;
+        file = state.file;
+        state.progress_done = 0;
+        state.progress_total = 0;
+    }
+    unsigned long port_value = 0;
+    try {
+        std::size_t parsed = 0;
+        port_value = std::stoul(port_text, &parsed);
+        if (parsed != port_text.size() || port_value == 0 || port_value > 65535) {
+            throw std::invalid_argument("port");
+        }
+    } catch (const std::exception&) {
+        state.sending = false;
+        set_status(state, "Enter a port between 1 and 65535.");
+        return;
+    }
+    if (file.empty()) {
+        state.sending = false;
+        set_status(state, "Choose a file before sending.");
+        return;
+    }
+
+    set_status(state, "Connecting...");
+    sender = std::jthread([&state, address = std::move(address),
+                           port = static_cast<std::uint16_t>(port_value),
+                           file = path_from_utf8(file)](std::stop_token stop) {
+        try {
+            send_file(address, port, file, stop,
+                      [&state](std::uint64_t done, std::uint64_t total) {
+                          set_progress(state, done, total);
+                      },
+                      [&state](const std::string& message) {
+                          set_status(state, message);
+                      });
+        } catch (const std::exception& error) {
+            set_status(state, std::string("Send failed: ") + error.what());
+        }
+        state.sending = false;
+    });
+}
+
+} // namespace
+
+int run_app() {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+        SDL_Log("Unable to initialize SDL: %s", SDL_GetError());
+        return 1;
+    }
+
+    SDL_Window* window = SDL_CreateWindow("Lantern Transfer", 960, 620, 0);
+    if (window == nullptr) {
+        SDL_Log("Unable to create the window: %s", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
+    if (renderer == nullptr) {
+        SDL_Log("Unable to create the renderer: %s", SDL_GetError());
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+    auto state = std::make_shared<AppState>();
+    SDL_StartTextInput(window);
+    std::jthread receiver([state](std::stop_token stop) {
+        try {
+            run_receiver("received", default_port, stop,
+                         [state](std::uint64_t done, std::uint64_t total) {
+                             set_progress(*state, done, total);
+                         },
+                         [state](const std::string& message) {
+                             set_status(*state, message);
+                         });
+        } catch (const std::exception& error) {
+            set_status(*state, std::string("Receiver failed: ") + error.what());
+        }
+    });
+    std::jthread sender;
+    bool running = true;
+    while (running) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_EVENT_QUIT) {
+                running = false;
+            } else if (event.type == SDL_EVENT_KEY_DOWN) {
+                if (event.key.key == SDLK_ESCAPE) {
+                    running = false;
+                } else if (event.key.key == SDLK_TAB) {
+                    std::lock_guard lock(state->mutex);
+                    state->active_field = state->active_field == Field::address
+                                             ? Field::port
+                                             : state->active_field == Field::port
+                                                   ? Field::file
+                                                   : Field::address;
+                } else if ((event.key.mod & SDL_KMOD_CTRL) &&
+                           event.key.key == SDLK_V) {
+                    if (char* clipboard = SDL_GetClipboardText()) {
+                        std::lock_guard lock(state->mutex);
+                        auto& value = active_value(*state);
+                        const auto max_length = state->active_field == Field::file ? 4096U : 64U;
+                        value.append(clipboard, std::min<std::size_t>(
+                                                    std::char_traits<char>::length(clipboard),
+                                                    max_length - std::min<std::size_t>(
+                                                                     max_length, value.size())));
+                        SDL_free(clipboard);
+                    }
+                } else if (event.key.key == SDLK_BACKSPACE) {
+                    std::lock_guard lock(state->mutex);
+                    remove_last_utf8_character(active_value(*state));
+                } else if (event.key.key == SDLK_RETURN &&
+                           state->active_field == Field::file) {
+                    begin_send(*state, sender);
+                }
+            } else if (event.type == SDL_EVENT_TEXT_INPUT) {
+                std::lock_guard lock(state->mutex);
+                auto& value = active_value(*state);
+                const auto max_length = state->active_field == Field::file ? 4096U : 64U;
+                if (value.size() < max_length) {
+                    value.append(event.text.text,
+                                 std::min<std::size_t>(
+                                     std::char_traits<char>::length(event.text.text),
+                                     max_length - value.size()));
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+                       event.button.button == SDL_BUTTON_LEFT) {
+                const float x = event.button.x;
+                const float y = event.button.y;
+                if (contains(address_box, x, y)) {
+                    state->active_field = Field::address;
+                } else if (contains(port_box, x, y)) {
+                    state->active_field = Field::port;
+                } else if (contains(file_box, x, y)) {
+                    state->active_field = Field::file;
+                } else if (contains(browse_button, x, y)) {
+                    static const SDL_DialogFileFilter filters[] = {{"All files", "*"}};
+                    SDL_ShowOpenFileDialog(
+                        on_file_selected, new std::shared_ptr<AppState>(state), window,
+                        filters, 1, nullptr, false);
+                } else if (contains(send_button, x, y)) {
+                    begin_send(*state, sender);
+                }
+            }
+        }
+
+        render(renderer, *state);
+        SDL_RenderPresent(renderer);
+        SDL_Delay(16);
+    }
+
+    receiver.request_stop();
+    if (sender.joinable()) {
+        sender.request_stop();
+        sender.join();
+    }
+    if (receiver.joinable()) {
+        receiver.join();
+    }
+    SDL_StopTextInput(window);
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return 0;
+}
+
+} // namespace lantern
