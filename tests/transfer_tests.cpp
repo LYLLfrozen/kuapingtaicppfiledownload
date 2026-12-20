@@ -185,6 +185,18 @@ int main() {
                                {}, {}, control);
         require(!std::filesystem::exists(active), "Cancelled download left temporary file.");
 
+        std::stop_source active_cancel;
+        control.pause_requested = [] { return false; };
+        const auto cancelled_dir = temp.path / "cancelled";
+        lantern::download_file("127.0.0.1", port, files[0], cancelled_dir,
+            active_cancel.get_token(), [&](auto done, auto total) {
+                if (done && done < total) active_cancel.request_stop();
+            }, {}, control);
+        require(active_cancel.stop_requested() && std::filesystem::is_empty(cancelled_dir),
+                "Active cancellation left a partial or final file.");
+        require(lantern::list_files("127.0.0.1", port, {}).size() == 3,
+                "Service unavailable after cancellation.");
+        control.pause_requested = [] { return true; };
         const auto original_time = std::filesystem::last_write_time(source);
         control.wait_for_resume = [&](std::stop_token) {
             std::filesystem::last_write_time(source, original_time + std::chrono::seconds(10));

@@ -46,6 +46,10 @@ void download_file(const std::string& address, std::uint16_t port, const RemoteF
                    ProgressCallback progress, StatusCallback status,
                    const DownloadControl& control = {});
 
+inline constexpr std::uint16_t discovery_port = 45988;
+// Peers announce the standard Lantern service. Only use the datagram source as the IP.
+void discover_devices(std::stop_token stop, const StatusCallback& on_device);
+
 void run_receiver(const std::filesystem::path& output_directory,
                   std::uint16_t port,
                   std::stop_token stop,

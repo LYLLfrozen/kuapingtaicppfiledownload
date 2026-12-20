@@ -64,6 +64,11 @@ struct Meter {
 
 enum class Job { list, upload, download };
 
+struct Peer {
+    std::string ip;
+    Clock::time_point seen;
+};
+
 struct AppState {
     std::mutex mutex;
     std::filesystem::path directory = "received";
@@ -71,6 +76,10 @@ struct AppState {
     std::string port = std::to_string(default_port);
     Field active_field = Field::address;
     bool select_all = false, busy = false, listening = false;
+    std::vector<Peer> peers;
+    bool choosing = false, cancelling = false, saved = false;
+    int peer_offset = 0;
+    std::string discovery_error;
     bool downloading = false, pause_requested = false, paused = false;
     std::condition_variable_any resume;
     std::filesystem::path download_path;
@@ -84,12 +93,13 @@ struct AppState {
 };
 
 constexpr SDL_FRect address_box{114, 83, 334, 38}, port_box{510, 83, 106, 38};
-constexpr SDL_FRect list_button{636, 83, 276, 38};
+constexpr SDL_FRect devices_button{630,83,136,38}, list_button{776,83,136,38};
 constexpr SDL_FRect file_box{114, 163, 460, 38}, browse_button{690, 163, 100, 38};
 constexpr SDL_FRect send_button{802, 163, 110, 38};
 constexpr SDL_FRect share_button{470, 14, 94, 34}, folder_button{572, 14, 110, 34};
 constexpr SDL_FRect auto_button{690, 14, 142, 34}, clear_button{840, 14, 96, 34};
-constexpr SDL_FRect pause_button{166,492,74,32}, reveal_button{248,492,124,32};
+constexpr SDL_FRect pause_button{144,492,64,32}, cancel_button{214,492,62,32};
+constexpr SDL_FRect reveal_button{282,492,100,32};
 constexpr int visible_rows = 4;
 constexpr SDL_Color muted{151,172,196,255}, bright{229,239,252,255}, blue{105,188,255,255},
                     green{74,217,179,255}, panel{23,35,51,255}, line{43,60,81,255},
@@ -331,6 +341,7 @@ void render(SDL_Renderer* r, TextRenderer& text, AppState& s) {
     field(address_box,Field::address,s.address,"输入对方的 IPv4 地址");
     text.draw(462,91,"端口",muted);
     field(port_box,Field::port,s.port,"端口");
+    button(devices_button, s.choosing ? "返回文件" : "设备 (" + std::to_string(s.peers.size()) + ")", false, !s.busy);
     button(list_button,"获取远端文件",true,!s.busy);
 
     fill_rect(r,{24,148,912,68},panel);
@@ -341,33 +352,54 @@ void render(SDL_Renderer* r, TextRenderer& text, AppState& s) {
     button(send_button,"上传",true,!s.busy);
 
     fill_rect(r,{24,226,912,248},panel);
-    text.draw(44,236,"远端文件",blue);
-    text.fit(144,236,498,s.hint,muted);
-    if (!s.files.empty()) {
-        const int pages = (int(s.files.size()) + visible_rows - 1) / visible_rows;
-        text.draw(646,236,std::to_string(s.offset / visible_rows + 1) + " / " +
-                  std::to_string(pages),muted);
-    }
-    button(previous,"上一页",false,s.offset > 0);
-    button(next,"下一页",false,s.offset + visible_rows < int(s.files.size()));
-    fill_rect(r,{25,268,910,32},{29,44,62,255});
-    text.draw(48,273,"文件名",muted);
-    text.draw(506,273,"类型",muted);
-    text.draw(656,273,"大小",muted);
-    text.draw(851,273,"操作",muted);
-    if (s.files.empty()) {
-        text.draw(341,369,"对方主动共享的文件会显示在这里",muted);
-    }
-    for (int i = 0; i < visible_rows && s.offset+i < int(s.files.size()); ++i) {
-        const auto& f = s.files[s.offset+i];
-        const float y = 308 + i * 40;
-        if (contains({25,y-8,910,40},mx,my)) fill_rect(r,{25,y-8,910,40},{29,48,69,255});
-        fill_rect(r,{48,y+3,3,17},blue);
-        text.fit(62,y,428,f.name);
-        text.fit(506,y,134,file_type(f.name),muted);
-        text.draw(656,y,units(f.size));
-        button(download_button(i),"下载",false,!s.busy);
-        fill_rect(r,{44,y+31,868,1},line);
+    if (s.choosing) {
+        text.draw(44,236,"局域网设备",blue);
+        text.fit(152,236,585,s.discovery_error.empty() ?
+                 "自动发现运行新版灯笼的设备，点击一行填入地址" : s.discovery_error, muted);
+        button(previous,"上一页",false,s.peer_offset > 0);
+        button(next,"下一页",false,s.peer_offset + visible_rows < int(s.peers.size()));
+        fill_rect(r,{25,268,910,32},{29,44,62,255});
+        text.draw(48,273,"IPv4 地址",muted);
+        text.draw(506,273,"端口",muted);
+        text.draw(851,273,"操作",muted);
+        if (s.peers.empty()) text.draw(244,369,"尚未发现设备，请确认对方已打开灯笼，或手动输入 IP",muted);
+        for (int i = 0; i < visible_rows && s.peer_offset+i < int(s.peers.size()); ++i) {
+            const float y = 308 + i * 40;
+            if (contains({25,y-8,910,40},mx,my)) fill_rect(r,{25,y-8,910,40},{29,48,69,255});
+            text.draw(48,y,s.peers[s.peer_offset+i].ip);
+            text.draw(506,y,std::to_string(default_port),muted);
+            button(download_button(i),"选择");
+            fill_rect(r,{44,y+31,868,1},line);
+        }
+    } else {
+        text.draw(44,236,"远端文件",blue);
+        text.fit(144,236,498,s.hint,muted);
+        if (!s.files.empty()) {
+            const int pages = (int(s.files.size()) + visible_rows - 1) / visible_rows;
+            text.draw(646,236,std::to_string(s.offset / visible_rows + 1) + " / " +
+                      std::to_string(pages),muted);
+        }
+        button(previous,"上一页",false,s.offset > 0);
+        button(next,"下一页",false,s.offset + visible_rows < int(s.files.size()));
+        fill_rect(r,{25,268,910,32},{29,44,62,255});
+        text.draw(48,273,"文件名",muted);
+        text.draw(506,273,"类型",muted);
+        text.draw(656,273,"大小",muted);
+        text.draw(851,273,"操作",muted);
+        if (s.files.empty()) {
+            text.draw(341,369,"对方主动共享的文件会显示在这里",muted);
+        }
+        for (int i = 0; i < visible_rows && s.offset+i < int(s.files.size()); ++i) {
+            const auto& f = s.files[s.offset+i];
+            const float y = 308 + i * 40;
+            if (contains({25,y-8,910,40},mx,my)) fill_rect(r,{25,y-8,910,40},{29,48,69,255});
+            fill_rect(r,{48,y+3,3,17},blue);
+            text.fit(62,y,428,f.name);
+            text.fit(506,y,134,file_type(f.name),muted);
+            text.draw(656,y,units(f.size));
+            button(download_button(i),"下载",false,!s.busy);
+            fill_rect(r,{44,y+31,868,1},line);
+        }
     }
     auto meter = [&](float x, const char* label, const Meter& m, SDL_Color accent) {
         fill_rect(r,{x,486,450,134},panel);
@@ -383,9 +415,11 @@ void render(SDL_Renderer* r, TextRenderer& text, AppState& s) {
         text.draw(x+264,578,(m.complete ? "平均 " : "")+units(speed)+"/s",accent);
     };
     meter(24,"上传 / 下载",s.task,blue);
-    if (s.downloading && !s.task.complete)
+    if (s.downloading && !s.saved && !s.task.complete) {
         button(pause_button, s.paused ? "继续" : s.pause_requested ? "暂停中" : "暂停",
-               s.paused, !s.pause_requested || s.paused);
+               s.paused, !s.cancelling && (!s.pause_requested || s.paused));
+        button(cancel_button,"取消",false,!s.cancelling);
+    }
     button(reveal_button, "显示位置");
     meter(486,"接收 / 对外共享",s.service,green);
 #ifdef __APPLE__
@@ -475,6 +509,7 @@ void begin(AppState& s, std::jthread& worker, Job job, RemoteFile remote = {}) {
         s.hint = "请先选择要上传的文件";
         return;
     }
+    s.choosing = s.cancelling = s.saved = false;
     s.busy = true;
     s.downloading = job == Job::download;
     s.pause_requested = s.paused = false;
@@ -524,6 +559,7 @@ void begin(AppState& s, std::jthread& worker, Job job, RemoteFile remote = {}) {
                     DownloadControl control;
                     control.location = [&](const std::filesystem::path& path) {
                         std::lock_guard lock(s.mutex);
+                        s.saved = !s.download_path.empty();
                         s.download_path = path;
                     };
                     control.pause_requested = [&] {
@@ -560,8 +596,38 @@ void begin(AppState& s, std::jthread& worker, Job job, RemoteFile remote = {}) {
             }
         }
         std::lock_guard lock(s.mutex);
-        s.downloading = s.paused = s.pause_requested = false;
+        if (s.downloading && stop.stop_requested()) {
+            if (s.saved) {
+                s.task.status = "下载已完成";
+                s.task.finish();
+            } else {
+                s.task = Meter{"已取消下载"};
+                s.download_path.clear();
+            }
+        }
+        s.cancelling = s.downloading = s.paused = s.pause_requested = false;
         s.busy = false;
+    });
+}
+
+std::jthread start_discovery(const std::shared_ptr<AppState>& state) {
+    return std::jthread([state](std::stop_token stop) {
+        try {
+            discover_devices(stop, [&](const std::string& ip) {
+                std::lock_guard lock(state->mutex);
+                auto& peers = state->peers;
+                for (auto& peer : peers) {
+                    if (peer.ip == ip) {
+                        peer.seen = Clock::now();
+                        return;
+                    }
+                }
+                if (peers.size() < 256) peers.push_back({ip, Clock::now()});
+            });
+        } catch (const std::exception& e) {
+            std::lock_guard lock(state->mutex);
+            state->discovery_error = e.what();
+        }
     });
 }
 
@@ -624,7 +690,8 @@ int run_app() {
         state->directory = path_from_utf8(home) / "received";
     }
 #endif
-    std::jthread receiver([state](std::stop_token stop) {
+    std::jthread discovery;
+    std::jthread receiver([state, &discovery](std::stop_token stop) {
         try {
             std::filesystem::create_directories(state->directory);
             run_receiver(state->directory, default_port, stop,
@@ -637,6 +704,7 @@ int run_app() {
                     auto& m = state->service;
                     if (!state->listening) {
                         state->listening = true;
+                        discovery = start_discovery(state);
                         m.status = "等待对方上传或下载";
                     } else {
                         m.status = message;
@@ -663,8 +731,9 @@ int run_app() {
     std::jthread sender;
     auto& s = *state;
     auto page = [&](int direction) {
-        const int offset = s.offset + direction * visible_rows;
-        if (offset >= 0 && offset < int(s.files.size())) s.offset = offset;
+        auto& start = s.choosing ? s.peer_offset : s.offset;
+        const int offset = start + direction * visible_rows;
+        if (offset >= 0 && offset < int(s.choosing ? s.peers.size() : s.files.size())) start = offset;
     };
     auto edit = [&](const char* input) {
         if (s.busy) return;
@@ -690,7 +759,8 @@ int run_app() {
             } else if (event.type == SDL_EVENT_KEY_DOWN) {
                 const auto key = event.key.key;
                 const bool ctrl = event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI);
-                if (key == SDLK_ESCAPE) running = false;
+                if (key == SDLK_ESCAPE && s.choosing) s.choosing = false;
+                else if (key == SDLK_ESCAPE) running = false;
                 else if (key == SDLK_TAB) {
                     s.active_field = Field((int(s.active_field)+1)%3);
                     s.select_all = false;
@@ -712,9 +782,16 @@ int run_app() {
                        event.button.button == SDL_BUTTON_LEFT) {
                 auto hit = [&](SDL_FRect box) { return contains(box,event.button.x,event.button.y); };
                 s.select_all = false;
-                if (hit(reveal_button)) {
+                if (hit(devices_button) && !s.busy) {
+                    s.choosing = !s.choosing;
+                    s.peer_offset = 0;
+                } else if (hit(cancel_button) && s.downloading && !s.saved && !s.task.complete) {
+                    s.cancelling = true;
+                    s.task.status = "正在取消下载…";
+                    sender.request_stop();
+                } else if (hit(reveal_button)) {
                     if (!reveal_download(s.download_path, s.directory)) s.hint = "无法打开下载位置";
-                } else if (hit(pause_button) && s.downloading && !s.task.complete) {
+                } else if (hit(pause_button) && s.downloading && !s.saved && !s.cancelling && !s.task.complete) {
                     if (s.paused) {
                         s.pause_requested = false;
                         s.resume.notify_all();
@@ -744,7 +821,19 @@ int run_app() {
                 else if (hit(send_button)) begin(s,sender,Job::upload);
                 else if (hit(previous)) page(-1);
                 else if (hit(next)) page(1);
-                else {
+                else if (s.choosing) {
+                    for (int i = 0; i < visible_rows && s.peer_offset+i < int(s.peers.size()); ++i) {
+                        if (!hit({25,300.0f+i*40,910,40})) continue;
+                        s.address = s.peers[s.peer_offset+i].ip;
+                        s.port = std::to_string(default_port);
+                        s.active_field = Field::address;
+                        s.files.clear();
+                        s.offset = 0;
+                        s.choosing = false;
+                        s.hint = "已选择 " + s.address + "，点击获取远端文件";
+                        break;
+                    }
+                } else {
                     for (int i = 0; i < visible_rows && s.offset+i < int(s.files.size()); ++i) {
                         if (hit(download_button(i))) begin(s,sender,Job::download,s.files[s.offset+i]);
                     }
@@ -764,6 +853,9 @@ int run_app() {
                     }
                 }
             }
+            const auto expiry = Clock::now() - std::chrono::seconds(12);
+            std::erase_if(s.peers, [&](const Peer& peer) { return peer.seen < expiry; });
+            if (s.peer_offset >= int(s.peers.size())) s.peer_offset = 0;
             text.update_density(window);
             render(renderer,text,s);
         }
@@ -779,6 +871,7 @@ int run_app() {
     if (receiver.joinable()) {
         receiver.join();
     }
+    discovery.request_stop();
     text.release_textures();
     TTF_CloseFont(font);
     TTF_Quit();

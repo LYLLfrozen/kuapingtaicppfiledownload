@@ -141,14 +141,17 @@ bool wait_for_socket(NativeSocket socket, bool writing, std::stop_token stop, bo
         } else {
             FD_SET(socket, &read_set);
         }
+        fd_set errors;
+        FD_ZERO(&errors);
+        FD_SET(socket, &errors);
         timeval timeout{};
         timeout.tv_usec = 200000;
 #ifdef _WIN32
         const int ready = select(0, writing ? nullptr : &read_set,
-                                 writing ? &write_set : nullptr, nullptr, &timeout);
+                                 writing ? &write_set : nullptr, &errors, &timeout);
 #else
         const int ready = select(socket + 1, writing ? nullptr : &read_set,
-                                 writing ? &write_set : nullptr, nullptr, &timeout);
+                                 writing ? &write_set : nullptr, &errors, &timeout);
 #endif
         if (ready > 0) {
             return true;
@@ -279,7 +282,7 @@ std::filesystem::path unique_destination(const std::filesystem::path& folder,
     throw std::runtime_error("无法为接收文件分配未占用的文件名。");
 }
 
-Socket connect_to(const std::string& ipv4_address, std::uint16_t port) {
+Socket connect_to(const std::string& ipv4_address, std::uint16_t port, std::stop_token stop) {
     Socket connection(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (!connection) {
         throw std::runtime_error(socket_error("创建网络套接字失败"));
@@ -290,10 +293,34 @@ Socket connect_to(const std::string& ipv4_address, std::uint16_t port) {
     if (inet_pton(AF_INET, ipv4_address.c_str(), &address.sin_addr) != 1) {
         throw std::runtime_error("请输入有效的 IPv4 地址。");
     }
-    if (connect(connection.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-        throw std::runtime_error(socket_error("连接接收方失败"));
+    const auto fd = connection.get();
+#ifdef _WIN32
+    u_long mode = 1;
+    if (ioctlsocket(fd, FIONBIO, &mode)) throw std::runtime_error("无法配置连接。");
+#else
+    const int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        throw std::runtime_error("无法配置连接。");
+#endif
+    if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+#ifdef _WIN32
+        const bool pending = WSAGetLastError() == WSAEWOULDBLOCK;
+        int length = sizeof(int);
+#else
+        const bool pending = errno == EINPROGRESS;
+        socklen_t length = sizeof(int);
+#endif
+        int error = 0;
+        if (!pending || !wait_for_socket(fd, true, stop) ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length) || error)
+            throw std::runtime_error("连接接收方失败。");
     }
-
+#ifdef _WIN32
+    mode = 0;
+    if (ioctlsocket(fd, FIONBIO, &mode)) throw std::runtime_error("无法恢复连接模式。");
+#else
+    if (fcntl(fd, F_SETFL, flags) < 0) throw std::runtime_error("无法恢复连接模式。");
+#endif
     return connection;
 }
 
@@ -467,6 +494,7 @@ void save_file(NativeSocket socket, const RemoteFile& entry,
             on_progress(completed, file_size);
         }
     }
+    if (stop.stop_requested()) return;
     output.close();
     if (!output) {
         throw std::runtime_error("保存接收文件失败。");
@@ -477,6 +505,7 @@ void save_file(NativeSocket socket, const RemoteFile& entry,
     std::filesystem::path destination;
     {
         std::lock_guard lock(commit_mutex);
+        if (stop.stop_requested()) return;
         destination = unique_destination(output_directory, filename);
         std::filesystem::rename(temporary, destination);
     }
@@ -647,7 +676,7 @@ void send_file(const std::string& ipv4_address,
         throw std::runtime_error("无法打开所选文件。");
     }
 
-    const auto connection = connect_to(ipv4_address, port);
+    const auto connection = connect_to(ipv4_address, port, stop);
     write_file_data(connection.get(), input, {path_to_utf8(file.filename()), file_size},
                     stop, on_progress, on_status);
 }
@@ -655,7 +684,7 @@ void send_file(const std::string& ipv4_address,
 std::vector<RemoteFile> list_files(const std::string& address, std::uint16_t port,
                                    std::stop_token stop) {
     SocketRuntime runtime;
-    const auto connection = connect_to(address, port);
+    const auto connection = connect_to(address, port, stop);
     const auto socket = connection.get();
     send_header(socket, "LST1", 0, 0, stop);
     const auto header = read_header(socket, stop);
@@ -678,7 +707,7 @@ void download_file(const std::string& address, std::uint16_t port, const RemoteF
     bool modern = control.pause_requested && control.wait_for_resume;
     std::uint64_t revision = 0;
     auto request = [&](std::uint64_t offset, bool first) {
-        connection = connect_to(address, port);
+        connection = connect_to(address, port, stop);
         auto socket = connection.get();
         send_entry(socket, file, stop, modern ? "GET2" : "GET1");
         if (modern) send_header(socket, "POS2", 0, offset, stop);
@@ -726,6 +755,54 @@ void download_file(const std::string& address, std::uint16_t port, const RemoteF
         return connection.get();
     };
     save_file(connection.get(), file, directory, stop, progress, status, control, resume);
+}
+
+void discover_devices(std::stop_token stop, const StatusCallback& on_device) {
+    SocketRuntime runtime;
+    Socket udp(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    int enabled = 1;
+    sockaddr_in endpoint{};
+    endpoint.sin_family = AF_INET;
+    endpoint.sin_port = htons(discovery_port);
+    if (!udp || setsockopt(udp.get(), SOL_SOCKET, SO_BROADCAST,
+                           reinterpret_cast<const char*>(&enabled), sizeof(enabled)) ||
+        bind(udp.get(), reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)))
+        throw std::runtime_error("设备发现不可用，请检查 UDP 45988 或手动输入 IP");
+
+    // Only announce our presence. No subnet probes or automatic TCP connections.
+    endpoint.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    std::array<char, 16> beacon{'L','A','N','T','E','R','N','1'};
+    using Clock = std::chrono::steady_clock;
+    write_u64(beacon.data()+8, std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    auto next = Clock::now();
+    while (!stop.stop_requested()) {
+        if (Clock::now() >= next) {
+            sendto(udp.get(), beacon.data(), static_cast<int>(beacon.size()), 0,
+                   reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint));
+            next = Clock::now() + std::chrono::seconds(3);
+        }
+        fd_set reads;
+        FD_ZERO(&reads);
+        FD_SET(udp.get(), &reads);
+        timeval timeout{0, 200000};
+        const int ready = select(static_cast<int>(udp.get()+1), &reads, nullptr, nullptr, &timeout);
+        if (ready < 0) throw std::runtime_error("设备发现已停止，请手动输入 IP");
+        if (!ready) continue;
+        std::array<char, 17> packet{};
+        sockaddr_in from{};
+#ifdef _WIN32
+        int size = sizeof(from);
+#else
+        socklen_t size = sizeof(from);
+#endif
+        const auto n = recvfrom(udp.get(), packet.data(), static_cast<int>(packet.size()), 0,
+                                reinterpret_cast<sockaddr*>(&from), &size);
+        if (n != 16 ||
+            !std::equal(beacon.begin(), beacon.begin()+8, packet.begin()) ||
+            std::equal(beacon.begin(), beacon.end(), packet.begin())) continue;
+        char ip[INET_ADDRSTRLEN]{};
+        if (inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip))) on_device(ip);
+    }
 }
 
 void run_receiver(const std::filesystem::path& output_directory,
