@@ -11,6 +11,7 @@
 #include <string_view>
 #include <system_error>
 #include <vector>
+#include <set>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -479,6 +480,60 @@ void save_file(NativeSocket socket, const RemoteFile& entry,
     }
 }
 
+struct SharedEntry {
+    std::filesystem::path path;
+    std::string name;
+};
+
+// Rebuild on each LIST/GET so additions and removals are visible immediately.
+// The wire format accepts a single filename, never a client-supplied path.
+std::vector<SharedEntry> expand_shares(const SharedFiles& roots, std::stop_token stop) {
+    namespace fs = std::filesystem;
+    std::vector<SharedEntry> result;
+    std::set<fs::path> seen;
+    std::set<std::string> names;
+    auto add = [&](const fs::path& path, const fs::path& relative) {
+        if (!seen.insert(path.lexically_normal()).second) return;
+        std::string prefix;
+        for (const auto& part : relative.parent_path()) {
+            prefix += path_to_utf8(part) + " - ";
+        }
+        const auto filename = path_to_utf8(path.filename());
+        if (prefix.size() + filename.size() > 255) prefix.clear();
+        auto name = prefix + filename;
+        if (!valid_name(name)) return;
+        for (int n = 2; !names.insert(name).second; ++n) {
+            name = prefix + path_to_utf8(path.stem()) + " (" + std::to_string(n) +
+                   ")" + path_to_utf8(path.extension());
+        }
+        result.push_back({path, std::move(name)});
+    };
+    for (const auto& root : roots) {
+        if (stop.stop_requested() || result.size() >= max_shares) break;
+        std::error_code ec;
+        const auto status = fs::symlink_status(root, ec);
+        if (fs::is_regular_file(status)) {
+            add(root, root.filename());
+            continue;
+        }
+        if (!fs::is_directory(status)) continue;
+        fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+        while (!ec && it != fs::recursive_directory_iterator{} &&
+               !stop.stop_requested() && result.size() < max_shares) {
+            const auto& path = it->path();
+            const auto name = path_to_utf8(path.filename());
+            const auto type = it->symlink_status(ec);
+            if (ec || name.starts_with('.') || fs::is_symlink(type)) {
+                it.disable_recursion_pending();
+            } else if (fs::is_regular_file(type) && !name.ends_with(".part")) {
+                add(path, path.lexically_relative(root));
+            }
+            it.increment(ec);
+        }
+    }
+    return result;
+}
+
 void receive_one(NativeSocket listener,
                 const std::filesystem::path& output_directory,
                 std::stop_token stop,
@@ -513,10 +568,9 @@ void receive_one(NativeSocket listener,
     const auto request = listing ? RemoteFile{} : read_entry(socket, header, stop, "GET1");
     std::vector<RemoteFile> entries;
     // Only local selections supply paths. Never resolve a peer-supplied path.
-    for (const auto& path : shares ? shares() : SharedFiles{}) {
+    for (const auto& [path, name] : expand_shares(shares ? shares() : SharedFiles{}, stop)) {
         std::error_code ec;
-        const auto name = path_to_utf8(path.filename());
-        if (!valid_name(name) || (!listing && name != request.name) ||
+        if ((!listing && name != request.name) ||
             !std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec))) {
             continue;
         }

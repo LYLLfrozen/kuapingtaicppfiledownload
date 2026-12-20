@@ -71,6 +71,7 @@ struct AppState {
     Field active_field = Field::address;
     bool select_all = false, busy = false, listening = false;
     SharedFiles shares;
+    bool share_received = true;
     std::vector<RemoteFile> files;
     int offset = 0;
     std::string hint = "输入目标 IP 后获取对方共享的文件";
@@ -82,7 +83,8 @@ constexpr SDL_FRect address_box{114, 83, 334, 38}, port_box{510, 83, 106, 38};
 constexpr SDL_FRect list_button{636, 83, 276, 38};
 constexpr SDL_FRect file_box{114, 163, 460, 38}, browse_button{690, 163, 100, 38};
 constexpr SDL_FRect send_button{802, 163, 110, 38};
-constexpr SDL_FRect share_button{648, 14, 174, 34}, clear_button{832, 14, 104, 34};
+constexpr SDL_FRect share_button{470, 14, 94, 34}, folder_button{572, 14, 110, 34};
+constexpr SDL_FRect auto_button{690, 14, 142, 34}, clear_button{840, 14, 96, 34};
 constexpr int visible_rows = 4;
 constexpr SDL_Color muted{151,172,196,255}, bright{229,239,252,255}, blue{105,188,255,255},
                     green{74,217,179,255}, panel{23,35,51,255}, line{43,60,81,255},
@@ -125,6 +127,15 @@ public:
         clear();
     }
 
+    void update_density(SDL_Window* window) {
+        const float density = SDL_GetWindowPixelDensity(window);
+        if (density <= 0 || density == density_) return;
+        if (!TTF_SetFontSize(font_, 16.0f * density)) return;
+        SDL_SetRenderScale(renderer_, density, density);
+        density_ = density;
+        clear();
+    }
+
     void draw(float x, float y, const std::string& text,
               SDL_Color color = {220, 229, 239, 255}) {
         if (text.empty()) {
@@ -158,15 +169,18 @@ public:
                                                                   destination.h}).first;
         }
 
-        const SDL_FRect destination{x, y, item->second.width, item->second.height};
+        // Align glyphs to backing pixels, including buttons with half-point centers.
+        const SDL_FRect destination{SDL_roundf(x * density_) / density_,
+                                    SDL_roundf(y * density_) / density_,
+                                    item->second.width / density_, item->second.height / density_};
         SDL_RenderTexture(renderer_, item->second.texture, nullptr, &destination);
     }
 
     void fit(float x, float y, int width, const std::string& value, SDL_Color color = bright) {
         size_t n = 0;
-        if (TTF_MeasureString(font_, value.c_str(), value.size(), width, nullptr, &n)
+        if (TTF_MeasureString(font_, value.c_str(), value.size(), int(width * density_), nullptr, &n)
             && n < value.size()) {
-            TTF_MeasureString(font_, value.c_str(), value.size(), width - 20, nullptr, &n);
+            TTF_MeasureString(font_, value.c_str(), value.size(), int((width - 20) * density_), nullptr, &n);
             draw(x, y, value.substr(0, n) + "…", color);
         } else {
             draw(x, y, value, color);
@@ -194,6 +208,7 @@ private:
 
     SDL_Renderer* renderer_;
     TTF_Font* font_;
+    float density_ = 1.0f;
     std::unordered_map<std::string, CachedTexture> textures_;
 };
 
@@ -300,10 +315,11 @@ void render(SDL_Renderer* r, TextRenderer& text, AppState& s) {
         }
     }
     text.draw(68,20,"灯笼   /   局域网文件传输");
-    text.draw(308,20,s.listening ? "●  正在监听  45987" : "●  未监听", s.listening ? green : danger);
-    button(share_button, "选择共享文件");
-    button(clear_button, "取消共享", false, !s.shares.empty());
-    text.draw(515,20,"已共享 " + std::to_string(s.shares.size()) + " 项", muted);
+    text.draw(272,20,s.listening ? "●  监听 45987" : "●  未监听", s.listening ? green : danger);
+    button(share_button, "共享文件");
+    button(folder_button, "共享文件夹");
+    button(auto_button, s.share_received ? "接收目录：开" : "接收目录：关", s.share_received);
+    button(clear_button, "取消共享", false, s.share_received || !s.shares.empty());
 
     fill_rect(r,{24,64,912,76},panel);
     text.draw(44,91,"目标 IP",muted);
@@ -368,12 +384,15 @@ void render(SDL_Renderer* r, TextRenderer& text, AppState& s) {
 #else
     text.draw(28,638,"保存位置  ./received",muted);
 #endif
-    text.draw(368,638,"共享文件可被局域网内其他人下载，请仅在可信网络中使用。",muted);
+    text.draw(242,638,"手动共享 " + std::to_string(s.shares.size()) + " 项",muted);
+    text.draw(400,638,s.share_received ? "接收目录自动共享中，局域网内其他人可下载。"
+                                      : "接收目录自动共享已关闭。仅在可信网络中共享。",muted);
 }
 
 struct Dialog {
     std::shared_ptr<AppState> state;
     bool sharing;
+    bool folder = false;
 };
 
 void SDLCALL on_file_selected(void* userdata, const char* const* paths, int) {
@@ -390,15 +409,15 @@ void SDLCALL on_file_selected(void* userdata, const char* const* paths, int) {
         return;
     }
     try {
-        SharedFiles selected;
+        SharedFiles selected = s.shares;
         for (; *paths; ++paths) {
             auto path = path_from_utf8(*paths);
+            if (std::find(selected.begin(), selected.end(), path) != selected.end()) continue;
+            const auto status = std::filesystem::symlink_status(path);
             if (selected.size() >= max_shares ||
-                !std::filesystem::is_regular_file(std::filesystem::symlink_status(path)) ||
-                std::any_of(selected.begin(), selected.end(), [&](const auto& p) {
-                    return p.filename() == path.filename();
-                })) {
-                s.hint = "共享未更改，请选择最多 4096 个不同名的普通文件";
+                !(dialog->folder ? std::filesystem::is_directory(status)
+                                 : std::filesystem::is_regular_file(status))) {
+                s.hint = "共享未更改，请选择普通文件或目录（最多 4096 项）";
                 return;
             }
             selected.push_back(std::move(path));
@@ -516,7 +535,7 @@ int run_app() {
         return 1;
     }
 
-    SDL_Window* window = SDL_CreateWindow("灯笼 - 局域网文件传输", 960, 680, 0);
+    SDL_Window* window = SDL_CreateWindow("灯笼 - 局域网文件传输", 960, 680, SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window == nullptr) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "启动失败",
                                  (std::string("无法创建程序窗口：") + SDL_GetError()).c_str(),
@@ -548,6 +567,7 @@ int run_app() {
 #endif
     std::jthread receiver([state](std::stop_token stop) {
         try {
+            std::filesystem::create_directories(state->directory);
             run_receiver(state->directory, default_port, stop,
                 [&](std::uint64_t done, std::uint64_t total) {
                     std::lock_guard lock(state->mutex);
@@ -570,7 +590,9 @@ int run_app() {
                 },
                 [&] {
                     std::lock_guard lock(state->mutex);
-                    return state->shares;
+                    auto roots = state->shares;
+                    if (state->share_received) roots.push_back(state->directory);
+                    return roots;
                 });
         } catch (const std::exception& error) {
             std::lock_guard lock(state->mutex);
@@ -639,7 +661,15 @@ int run_app() {
                     lock.unlock();
                     SDL_ShowOpenFileDialog(on_file_selected, new Dialog{state,sharing},
                                            window,nullptr,0,nullptr,sharing);
+                } else if (hit(folder_button)) {
+                    lock.unlock();
+                    SDL_ShowOpenFolderDialog(on_file_selected, new Dialog{state,true,true},
+                                             window,nullptr,true);
+                } else if (hit(auto_button)) {
+                    s.share_received = !s.share_received;
+                    s.hint = s.share_received ? "已自动共享接收目录" : "已关闭自动共享，手动共享仍有效";
                 } else if (hit(clear_button)) {
+                    s.share_received = false;
                     s.shares.clear();
                     s.hint = "已停止接受新的共享下载请求";
                 } else if (hit(list_button)) begin(s,sender,Job::list);
@@ -666,6 +696,7 @@ int run_app() {
                     }
                 }
             }
+            text.update_density(window);
             render(renderer,text,s);
         }
         SDL_RenderPresent(renderer);

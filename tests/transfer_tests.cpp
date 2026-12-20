@@ -1,5 +1,6 @@
 #include "lantern/transfer.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -77,7 +78,7 @@ int main() {
         int saved_count = 0;
         std::string receiver_error;
 
-        std::atomic_bool sharing{true};
+        std::atomic_bool sharing{true}, share_directory{false};
         write_file(input_directory / "private.txt", {'x'});
         std::jthread receiver([&](std::stop_token stop) {
             try {
@@ -98,6 +99,7 @@ int main() {
                         }
                         changed.notify_all();
                     }, [&] {
+                        if (share_directory.load()) return lantern::SharedFiles{output_directory};
                         return sharing.load() ? lantern::SharedFiles{source, empty_source, unicode_source}
                                               : lantern::SharedFiles{};
                     });
@@ -167,6 +169,28 @@ int main() {
         sharing = false;
         require(lantern::list_files("127.0.0.1", port, {}).empty() && rejected(files[0]),
                 "Revoked share still accessible.");
+
+        share_directory = true;
+        require(lantern::list_files("127.0.0.1", port, {}).size() == 4,
+                "Received files were not shared.");
+        const auto sub = output_directory / "nested";
+        std::filesystem::create_directories(sub / ".hidden");
+        write_file(sub / ".hidden" / "secret.txt", {'x'});
+        write_file(sub / "pending.part", {'x'});
+        write_file(sub / "sample.bin", unicode_payload);
+#ifndef _WIN32
+        std::filesystem::create_directory_symlink(input_directory, sub / "link");
+        std::filesystem::create_symlink(source, sub / "alias");
+#endif
+        const auto updated = lantern::list_files("127.0.0.1", port, {});
+        const auto nested = std::find_if(updated.begin(), updated.end(), [](const auto& item) {
+            return item.name == "nested - sample.bin";
+        });
+        require(updated.size() == 5 && nested != updated.end(), "Unexpected directory contents.");
+        lantern::download_file("127.0.0.1", port, *nested, downloads, {}, {}, {});
+        require(read_file(downloads / nested->name) == unicode_payload, "Wrong nested file.");
+        std::filesystem::remove(sub / "sample.bin");
+        require(rejected(*nested), "Removed file still shared.");
 
         receiver.request_stop();
         receiver.join();
